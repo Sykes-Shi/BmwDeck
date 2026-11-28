@@ -6,8 +6,10 @@ import io.github.shaonialife.cardeck.audio.AudioCodec
 import io.github.shaonialife.cardeck.audio.AudioProfile
 import io.github.shaonialife.cardeck.audio.AudioSender
 import io.github.shaonialife.cardeck.audio.AudioTuning
+import io.github.shaonialife.cardeck.audio.CompatAudioProfile
 import io.github.shaonialife.cardeck.audio.ReceiverAudioClock
 import io.github.shaonialife.cardeck.iap2.Iap2Csm
+import io.github.shaonialife.cardeck.iap2.VehicleLocationObservation
 import io.github.shaonialife.cardeck.iap2.Iap2MessageIds
 import io.github.shaonialife.cardeck.iap2.Iap2SenderSession
 import io.github.shaonialife.cardeck.net.EndpointHosts
@@ -60,6 +62,9 @@ class AirPlayClient(
      */
     @Volatile
     private var endpoint: Iap2SenderSession.CarPlayEndpoint = initialEndpoint
+
+    /** Audio preferences for this receiver and phone during the current session. */
+    internal var compatAudio = CompatAudioProfile()
 
     /** 端点代数：ensureConnected 用它检测「连接途中端点被换掉」，避免把新端点的请求发到旧地址。 */
     @Volatile
@@ -511,6 +516,11 @@ class AirPlayClient(
     /** 心跳线程的存活判据：RTSP socket 仍连着。 */
     private fun isSessionAlive(): Boolean = socket?.isClosed == false
 
+    @Volatile
+    private var vehicleLocation: VehicleLocationObservation? = null
+
+    internal fun vehicleLocationSummary(): String = vehicleLocation?.summary() ?: VehicleLocationObservation.DISCONNECTED
+
     fun close() {
         runCatching { socket?.close() }
         socket = null
@@ -519,11 +529,13 @@ class AirPlayClient(
         // 新连接总是从**明文**开始（pair-verify 成功后才切加密）：旧连接的 cipher 必须
         // 清掉，否则重连后的读线程会把明文应答当密文帧解，后续所有请求超时。
         cipher = null
-        synchronized(rtspWriteLock) {
+        val finishedObservation = synchronized(rtspWriteLock) {
             readerSocket = null
             readerThread = null
             readerGeneration++
+            vehicleLocation.also { vehicleLocation = null }
         }
+        finishedObservation?.let { log("CAR-GPS: " + it.finish()) }
         failAllPending("控制通道关闭")
         runCatching { iapTunnel?.socket?.close() }
         iapTunnel = null
@@ -1203,6 +1215,8 @@ class AirPlayClient(
         /** 车机→手机 iAP2 消息回调（CSM 帧字节）。 */
         var onIapMessage: ((Iap2Csm.Frame) -> Unit)? = null
 
+        private val locationObservation = vehicleLocation
+
         private val parser =
             Iap2Csm
                 .Parser()
@@ -1337,9 +1351,14 @@ class AirPlayClient(
             messageCount++
             val frames = parser.offer(bytes)
             for (frame in frames) {
+                locationObservation?.observe(frame)
+                if (frame.messageId == VehicleLocationObservation.LOCATION_REPORT) {
+                    onIapMessage?.invoke(frame)
+                    continue
+                }
                 // hex 格式化有成本：只在真要打日志的分支里做（此前每条消息都先算一遍）
                 if (messageCount <= 20) {
-                    val hex = bytes.joinToString(" ") { "%02x".format(it) }
+                    val hex = frame.body.take(54).joinToString(" ") { "%02x".format(it) }
                     log(
                         "$logPrefix: iAP2 msg #$messageCount id=0x${frame.messageId.toString(16)} " +
                             "(${Iap2MessageIds.nameOf(frame.messageId)}) body=${frame.body.size}B " +
@@ -1491,6 +1510,7 @@ class AirPlayClient(
     private fun obtainIapLink(): VirtualIap2Link =
         iapLink ?: synchronized(this) {
             val generation = readerGeneration
+            val locationObservation = vehicleLocation
             iapLink
                 ?: VirtualIap2Link(
                     log = { line -> log(line) },
@@ -1500,6 +1520,7 @@ class AirPlayClient(
                     alive = { !cancelled && generation == readerGeneration && socket?.isClosed == false },
                     splitControlIapFrames = BmwControlIapCompatibility.matches(receiverIdentity()),
                     currentCtrlInviteCount = currentCtrlInviteCount,
+                    observeCarFrame = { frame -> locationObservation?.observe(frame) },
                 ).also {
                     it.onMediaKey = { keyCode -> onMediaKey?.invoke(keyCode) }
                     it.begin()
@@ -1563,7 +1584,7 @@ class AirPlayClient(
                 val head =
                     "IAPLINK: tx(控制通道) #$controlIapCount ${frame.size}B [$statusLine]" +
                         (if (frameSummary.isEmpty()) "" else " $frameSummary elapsed=${SystemClock.elapsedRealtime() - startedAt}ms") +
-                        (if (reply.isEmpty()) "" else " resp=${reply.size}B hex=" + hexPrefix(reply))
+                        (if (reply.isEmpty()) "" else " resp=${reply.size}B")
                 if (controlIapCount <= 10 || controlIapCount % 50 == 0 || reply.isNotEmpty()) {
                     log(head)
                 }
@@ -1592,12 +1613,6 @@ class AirPlayClient(
             }
         return "ctrl=0x${u8(4).toString(16)} seq=${u8(5)} ack=${u8(6)} session=${u8(7)}$message"
     }
-
-    /** 应答体的十六进制前缀（诊断用，截断到 24 字节）。 */
-    private fun hexPrefix(
-        bytes: ByteArray,
-        limit: Int = 24,
-    ): String = bytes.take(limit).joinToString(" ") { "%02x".format(it) } + if (bytes.size > limit) "…" else ""
 
     /**
      * 报文全量十六进制（故障取证用）：默认最多 480 字节、每行 48 字节。
@@ -2011,38 +2026,14 @@ class AirPlayClient(
         }
     }
 
-    /**
-     * 按车机 `/info` 的 audioFormats / audioLatencies 生成**候选音频档位**（有序）。
-     *
-     * 与旧实现（只返回一个「协商结果」）的差别（2026-10-19 Honda HFT 实测）：
-     * 车机常常「接受某档位的 SETUP、给 dataPort、照收 UDP 包，但内部音频通路起不来」，
-     * 几秒后整条会话被拆。因此调用方必须能**换档重试**，这里返回全部合法档位。
-     *
-     * 规则：
-     *  1. 只取 `type=100`（主音频）；
-     *  2. 每个 `audioType` 档位按自己的 `audioOutputFormats` 位图匹配 PCM 格式
-     *     （48k 立体声 bit15 优先，其次 44.1k 立体声 bit11）；
-     *  3. 排序：默认 `media` 档优先（真 iPhone 媒体音频通路，奥迪实测唯一能出声的档）；
-     *     [preferCompat]=true 时反过来把非 media（compatibility 等）排前面——
-     *     部分车机 media 档只声明 44.1k 且其音频通路只吃 48k，只能用兼容档；
-     *  4. 延迟取该 (type, audioType) 在 audioLatencies 的 outputLatencyMicros，
-     *     取不到用 [AUDIO_LATENCY_FALLBACK_MS]。
-     * 拿不到 /info 时回退协议基线（media + PCM48k + 250ms），与改动前一致。
-     */
-    fun audioCandidates(preferCompat: Boolean = false): List<AudioProfile> {
-        val baseline =
-            listOf(
-                AudioProfile(AUDIO_TYPE_MEDIA, AUDIO_FORMAT_PCM_48K_STEREO, 48_000, AUDIO_LATENCY_FALLBACK_MS),
-            )
-        val info = negotiatedInfo ?: return baseline
+    /** Receiver-declared stereo media outputs, in negotiation order. */
+    fun audioCandidates(): List<AudioProfile> {
+        val info = negotiatedInfo ?: return emptyList()
         val declared =
             (info["audioFormats"] as? List<*>)
-                ?.mapNotNull { it as? Map<*, *> }
+                ?.filterIsInstance<Map<*, *>>()
                 .orEmpty()
-        if (declared.isEmpty()) {
-            log("AIRPLAY: 车机 /info 未声明 audioFormats → 按协议基线尝试")
-            return baseline
-        }
+        if (declared.isEmpty()) return emptyList()
 
         // ---- 1) AAC-LC 通路：MainHighAudio(102) 优先，其次 type=100 ----
         // 车机若在 102/media 上声明 AAC-LC，说明它有一条独立的高质量媒体音频通路
@@ -2088,41 +2079,26 @@ class AirPlayClient(
                 val type = (channel["audioType"] as? String)?.lowercase()
                 type == AUDIO_TYPE_MEDIA || type == "compatibility" || type == "default"
             }
-        val pool = mediaTypes.ifEmpty { formats }
         // 外层按格式（48k → 44.1k），内层按车机声明顺序：同档位时 48k 自然排在前面
         listOf(AUDIO_FORMAT_PCM_48K_STEREO to 48_000, AUDIO_FORMAT_PCM_44K_STEREO to 44_100)
             .forEach { (bit, rate) ->
-                pool.forEach { channel ->
+                mediaTypes.forEach { channel ->
                     val output = (channel["audioOutputFormats"] as? Number)?.toLong() ?: 0L
                     if ((output and bit) == 0L) return@forEach
                     val type = (channel["audioType"] as? String)?.lowercase() ?: return@forEach
                     pcm += AudioProfile(type, bit, rate, latencyFor(info, type, AUDIO_STREAM_TYPE))
                 }
             }
-        // 媒体档最优先；其余按 compatibility → default 的熟悉度排序（组内保持 48k 先）
-        val priority = { type: String ->
-            when {
-                type == AUDIO_TYPE_MEDIA && !preferCompat -> 0
-                type == "compatibility" && !preferCompat -> 1
-                type == "compatibility" && preferCompat -> 0
-                type == AUDIO_TYPE_MEDIA && preferCompat -> 2
-                else -> 3
+        val orderedPcm = pcm.sortedBy { profile ->
+            when (profile.audioType) {
+                AUDIO_TYPE_MEDIA -> 0
+                "compatibility" -> 1
+                else -> 2 // default
             }
         }
-        // 「兼容档」= 强制走 PCM 旧通路（跳过 AAC）：AAC-LC 在某些车机上会被 SETUP 直接
-        // 拒掉，留一个人工入口，免得自动候选每次都先撞一次墙。
-        val ordered =
-            (if (preferCompat) emptyList() else aac.distinctBy { it.key }) +
-                pcm.sortedBy { priority(it.audioType) }
-        if (ordered.isEmpty()) {
-            log(
-                "AIRPLAY: 车机未声明可用的 AAC-LC / PCM 立体声格式" +
-                    "（共 ${declared.size} 档）→ 仍按基线尝试",
-            )
-            return baseline
-        }
-        log("AIRPLAY: 音频候选（按偏好）=${ordered.map { it.label }}")
-        return ordered.distinctBy { it.key }
+        val ordered = (aac + orderedPcm).distinctBy { it.key }
+        if (ordered.isNotEmpty()) log("AIRPLAY: 音频候选（按偏好）=${ordered.map { it.label }}")
+        return ordered
     }
 
     /** 该 (type, audioType) 档位声明的输出延迟（ms）；无有效值用兜底。 */
@@ -2146,10 +2122,7 @@ class AirPlayClient(
         return declaredMs?.coerceAtLeast(AUDIO_LATENCY_FALLBACK_MS) ?: AUDIO_LATENCY_FALLBACK_MS
     }
 
-    /**
-     * 车机身份文本（音频档位记忆的键来源）：只用 /info 里稳定的 model + manufacturer，
-     * 蓝牙名/固件串会随重连变化，不能进键。
-     */
+    /** 从 /info 读取制造商与型号，供车机识别和音频档案匹配。 */
     fun receiverIdentity(): String {
         val info = negotiatedInfo ?: return "unknown"
         val manufacturer = (info["manufacturer"] as? String).orEmpty().trim()
@@ -2292,6 +2265,7 @@ class AirPlayClient(
             log("EVENT: SETUP 未提供 eventPort，跳过")
             return
         }
+        val eventGeneration = readerGeneration
         val host = receiverHost() ?: return
         try {
             val socket = Socket()
@@ -2378,16 +2352,14 @@ class AirPlayClient(
                                 } catch (error: Throwable) {
                                     // 不能只 catch IllegalArgumentException：越界/长度异常若逃出
                                     // 这里会直接打死事件读线程，车机会把整个会话拆掉。
-                                    commandError = "${error.javaClass.simpleName}: ${error.message}"
+                                    commandError = error.javaClass.simpleName
                                     null
                                 }
                             val command = parsed as? Map<*, *>
                             if (command == null) {
-                                // 车机每秒都会 POST 一条解不出来的 /command——按「体型指纹」
-                                // 去重，每种体型留一次全文（原因 + 报文头 + 完整 hex），其余只计数。
+                                // 未分类的命令也可能包含定位分片，只按长度记录解析结果。
                                 badEventCommands++
-                                val signature =
-                                    message.body.size.toString() + ":" + hexPrefix(message.body, 8)
+                                val signature = message.body.size.toString()
                                 if (badEventSignatures.add(signature) && badEventSignatures.size <= 4) {
                                     log(
                                         "EVENT: 命令无法识别 [$firstLine] body=${message.body.size}B " +
@@ -2397,13 +2369,13 @@ class AirPlayClient(
                                         "EVENT: 命令报文头=" +
                                             message.head.replace("\r\n", " | ").take(300),
                                     )
-                                    log("EVENT: 命令报文体（${message.body.size}B）hex=" + hexDump(message.body))
                                 }
                                 if (badEventCommands % 120 == 0) {
                                     log("EVENT: 累计 $badEventCommands 条 /command 解析失败（已静默，仅计数）")
                                 }
                                 continue
                             }
+                            if (command["type"] == "iAPSendMessage" && readerGeneration != eventGeneration) continue
                             try {
                                 onCommand(command)
                             } catch (error: Exception) {
@@ -2753,6 +2725,9 @@ class AirPlayClient(
         } finally {
             // 只由「当前」读线程清账：重连会换 socket 与新读线程，旧线程不得误伤新会话
             if (generation == readerGeneration) {
+                synchronized(rtspWriteLock) {
+                    if (generation == readerGeneration) vehicleLocation?.finish()
+                }
                 try {
                     runCatching {
                         if (!cancelled && BmwControlIapCompatibility.matches(receiverIdentity())) {
@@ -2853,6 +2828,8 @@ class AirPlayClient(
             previous = readerSocket
             readerSocket = client
             val generation = ++readerGeneration
+            vehicleLocation?.finish()
+            vehicleLocation = VehicleLocationObservation(SystemClock::elapsedRealtime, System::currentTimeMillis)
             readerThread =
                 Thread({ readLoop(client, generation) }, "airplay-rtsp-reader").apply {
                     isDaemon = true

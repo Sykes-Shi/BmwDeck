@@ -39,7 +39,7 @@ object ReceiverProfile {
     data class Profile(
         val era: Era,
         val wifiGen: WifiGen,
-        /** 身份键（与 MfiLengthMemory/AudioProfileMemory 同源，后续 Memory 并表用）。 */
+        /** 与 MfiLengthMemory 使用相同的接收端身份键。 */
         val identityKey: String,
         /** 判定依据（可解释性：每条结论对应的信号原文）。 */
         val reasons: List<String>,

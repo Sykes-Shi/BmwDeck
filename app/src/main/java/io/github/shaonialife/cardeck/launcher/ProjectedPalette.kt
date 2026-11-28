@@ -119,6 +119,9 @@ internal class ProjectedPalette(context: Context, val day: Boolean) {
             }
             R.id.dashOpenPlayer, R.id.dashGoHome, R.id.dashGoWork ->
                 dashboardButton(view, 12)
+            R.id.dashMusicApps, R.id.dashChooseNetEase, R.id.dashChooseSpotify ->
+                dashboardButton(view, 14, primary = true)
+            R.id.dashCloseMusicApps -> dashboardButton(view, 0)
             R.id.dashPlayPause -> dashboardButton(view, 0, primary = true)
             R.id.dashPrev, R.id.dashNext -> dashboardButton(view, 0)
             R.id.carMediaPlayPause -> focusButton(view, R.drawable.bg_car_media_play, 0)
@@ -133,17 +136,18 @@ internal class ProjectedPalette(context: Context, val day: Boolean) {
                 ).also { view.setTag(R.id.carMutedTextRole, it) }
                 val normal = if (muted) mediaSecondary else text
                 when (view.id) {
-                    R.id.dashOpenPlayer, R.id.dashGoHome, R.id.dashGoWork -> {
+                    R.id.dashOpenPlayer, R.id.dashMusicApps, R.id.dashGoHome, R.id.dashGoWork -> {
                         view.setTextColor(focusContent(normal))
                         view.compoundDrawableTintList = focusContent(if (view.id == R.id.dashOpenPlayer) mediaSecondary else accent)
                     }
-                    R.id.carMediaOpenOriginal -> view.setTextColor(focusContent(normal))
+                    R.id.dashChooseNetEase, R.id.dashChooseSpotify, R.id.carMediaOpenOriginal ->
+                        view.setTextColor(focusContent(normal))
                     else -> view.setTextColor(normal)
                 }
             }
             is ImageView -> when (view.id) {
                 R.id.carMediaPlayPause -> view.imageTintList = focusContent(accent)
-                R.id.dashPlayPause -> view.imageTintList = focusContent(text)
+                R.id.dashPlayPause, R.id.dashCloseMusicApps -> view.imageTintList = focusContent(text)
                 R.id.dashPrev, R.id.dashNext, R.id.carMediaPrevious, R.id.carMediaNext, R.id.carMediaBack ->
                     view.imageTintList = focusContent(text)
             }

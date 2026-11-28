@@ -983,6 +983,49 @@
                                 android:thumb="@drawable/sw_thumb"
                                 app:track="@drawable/sw_track" />
                         </LinearLayout>
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:background="@drawable/phone_card"
+                            android:orientation="vertical"
+                            android:paddingHorizontal="16dp"
+                            android:paddingVertical="10dp">
+                            <androidx.appcompat.widget.SwitchCompat
+                                android:id="@+id/carWifiAutoSwitch"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:minHeight="48dp"
+                                android:text="连上车机 Wi-Fi 时自动连接"
+                                android:textColor="@color/phone_ink"
+                                android:textSize="15sp"
+                                android:textStyle="bold"
+                                android:thumb="@drawable/sw_thumb"
+                                app:track="@drawable/sw_track" />
+                            <TextView
+                                android:id="@+id/carWifiAutoHint"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginBottom="4dp"
+                                android:text="连上已验证的车机 Wi-Fi 后自动发起连接。"
+                                android:textColor="@color/phone_muted"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+                        <Button
+                            android:id="@+id/btnCompatibilityProfiles"
+                            style="?android:attr/borderlessButtonStyle"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginVertical="4dp"
+                            android:background="@drawable/phone_field"
+                            android:backgroundTint="@null"
+                            android:gravity="center_vertical|start"
+                            android:minHeight="48dp"
+                            android:paddingHorizontal="16dp"
+                            android:text="车机、手机与音频模式"
+                            android:textAllCaps="false"
+                            android:textColor="@color/phone_accent"
+                            android:visibility="gone" />
                         <Button
                             android:id="@+id/btnCarShortcuts"
                             style="?android:attr/borderlessButtonStyle"
@@ -999,7 +1042,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:paddingHorizontal="16dp"
-                            android:text="应用内点屏幕左边的侧栏按钮，或用宝马旋钮向左快拨两次，可展开 BmwDeck 栏。旋转选择图标，按下打开。横屏网易云的完整侧栏在右边，向左拨一次可退出已选中的右栏。"
+                            android:text="在首页卡片或应用里，点屏幕左边的把手，或把宝马旋钮向左快拨两次，即可展开 BmwDeck 栏。转动旋钮选择，按下打开。选中侧栏时向右拨一次即可收起。"
                             android:textColor="@color/phone_muted"
                             android:textSize="12sp" />
                     </LinearLayout>
@@ -1023,6 +1066,7 @@
                             android:letterSpacing="-0.025"
                             android:layout_marginTop="16dp"
                             android:layout_marginBottom="8dp" />
+                        <include layout="@layout/phone_vehicle_location" />
                         <LinearLayout
                             android:id="@+id/logCard"
                             android:layout_width="match_parent"

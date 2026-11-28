@@ -85,6 +85,17 @@
             android:theme="@style/Theme.CarPlaySender.PhoneSettings"
             android:exported="false" />
 
+        <receiver
+            android:name=".net.CarWifiArrivalReceiver"
+            android:enabled="false"
+            android:exported="true"
+            android:permission="android.permission.BLUETOOTH_PRIVILEGED">
+            <intent-filter>
+                <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+                <action android:name="android.bluetooth.device.action.ACL_DISCONNECTED" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".service.CarPlayService"
             android:exported="false"

@@ -14,11 +14,11 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "io.github.shaonialife.cardeck.bmwprobe"
+        applicationId = "io.github.shaonialife.cardeck.bmwprobe.compat"
         minSdk = 31
         targetSdk = 34
-        versionCode = 178
-        versionName = "$appVersionName-v58-center"
+        versionCode = 181
+        versionName = "$appVersionName-v61-compat"
     }
 
     signingConfigs {

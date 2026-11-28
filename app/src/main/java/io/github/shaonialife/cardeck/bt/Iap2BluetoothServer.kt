@@ -48,6 +48,7 @@ class Iap2BluetoothServer(
 
     @Volatile
     private var activeChannel: Iap2LinkChannel? = null
+    internal val hasControlChannel: Boolean get() = activeChannel != null
 
     @Volatile
     private var running = false
@@ -141,7 +142,8 @@ class Iap2BluetoothServer(
         activeChannel = channel
         BtSessionGate.inboundActive = true
         try {
-            channel.runSenderSession(context, SESSION_TIMEOUT_MILLIS, log, onEndpoint, onWifiCredentials, onEndpointUpdate)
+            val peerAddress = runCatching { socket.remoteDevice.address }.getOrNull()
+            channel.runSenderSession(context, SESSION_TIMEOUT_MILLIS, log, onEndpoint, onWifiCredentials, onEndpointUpdate, peerAddress)
         } catch (error: IOException) {
             log("SESSION 失败: ${error.message}")
         } finally {

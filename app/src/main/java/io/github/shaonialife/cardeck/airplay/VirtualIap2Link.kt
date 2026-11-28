@@ -5,6 +5,7 @@ import io.github.shaonialife.cardeck.iap2.Iap2Csm
 import io.github.shaonialife.cardeck.iap2.Iap2LinkEngine
 import io.github.shaonialife.cardeck.iap2.Iap2MessageIds
 import io.github.shaonialife.cardeck.iap2.MfiLengthMemory
+import io.github.shaonialife.cardeck.iap2.VehicleLocationObservation
 import io.github.shaonialife.cardeck.input.ConsumerKeys
 import java.security.SecureRandom
 import java.util.TimeZone
@@ -47,6 +48,7 @@ class VirtualIap2Link(
     private val splitControlIapFrames: Boolean = false,
     /** 本轮车机连接邀请的累计计数；用于补偿邀请前发送、未获响应的 DETECT。 */
     private val currentCtrlInviteCount: () -> Int = { 0 },
+    private val observeCarFrame: (Iap2Csm.Frame) -> Unit = {},
 ) {
     private val lock = Any()
     private val engine =
@@ -839,8 +841,11 @@ class VirtualIap2Link(
         frameCount++
         val frames = parser.offer(bytes)
         for (frame in frames) {
-            val hex = frame.body.joinToString(" ") { "%02x".format(it) }
+            observeCarFrame(frame)
+            // The link engine already handles its normal acknowledgement.
+            if (frame.messageId == VehicleLocationObservation.LOCATION_REPORT) continue
             if (frameCount <= 30 || frameCount % 100 == 0) {
+                val hex = frame.body.take(54).joinToString(" ") { "%02x".format(it) }
                 log(
                     "IAPLINK: rx 0x${frame.messageId.toString(16)} " +
                         "(${Iap2MessageIds.nameOf(frame.messageId)}) ${frame.body.size}B hex=${hex.take(160)}",
@@ -849,7 +854,7 @@ class VirtualIap2Link(
             maybeRespondControlCsmLocked(frame)
         }
         if (frames.isEmpty() && frameCount <= 10) {
-            log("IAPLINK: rx ${bytes.size}B（非 CSM）hex=" + bytes.joinToString(" ") { "%02x".format(it) }.take(160))
+            log("IAPLINK: rx ${bytes.size}B（等待完整 CSM）")
         }
     }
 

@@ -192,7 +192,7 @@ class DockActivity : CarAppearanceActivity() {
 
     private fun route(input: CarControllerInput, at: Long, scene: () -> Boolean, grant: () -> Boolean): Boolean {
         val frame = VirtualLauncher.appRailFrame
-        val onRight = frame?.rightDock ?: VirtualLauncher.dockOnRight
+        val onRight = frame?.rightDock == true
         val collapsed = frame?.expanded == false
         val generation = frame?.sceneGeneration
         fun sameApp() = if (generation == null) VirtualLauncher.appRailFrame == null
@@ -211,7 +211,7 @@ class DockActivity : CarAppearanceActivity() {
                     leaveDock()
                     return false
                 }
-                lease = { scene() && sameApp() && (VirtualLauncher.appRailFrame?.rightDock ?: VirtualLauncher.dockOnRight) == onRight }
+                lease = { scene() && sameApp() }
                 screenGrant = grant
                 renderHome()
                 select(appsContainer?.findViewWithTag<View>(CheyuDockTool.NEXT) ?: home)
@@ -259,8 +259,8 @@ class DockActivity : CarAppearanceActivity() {
         object : Runnable {
             override fun run() {
                 refresh()
-                VirtualLauncher.checkNetEaseRail()
-                pollHandler.postDelayed(this, if (VirtualLauncher.dockOnRight) 900 else 3_000)
+                VirtualLauncher.checkAppRailForeground()
+                pollHandler.postDelayed(this, 3_000)
             }
         }
 

@@ -179,8 +179,8 @@ object VirtualLauncher {
         )
     }
 
-    /** 分屏主轴长度（应用区坐标系）：横=appAreaWidth、竖=appAreaHeight。 */
-    private fun splitMainLen(): Int = if (dockAtBottom) appAreaHeight else appAreaWidth
+    /** 首页卡片占满画布；展开的栏覆盖卡片，不改变地图虚拟屏尺寸。 */
+    private fun splitMainLen(): Int = if (dockAtBottom) streamHeightPx else streamWidthPx
 
     val runningApps = LinkedHashSet<ComponentName>()
 
@@ -441,6 +441,7 @@ object VirtualLauncher {
     /** 当前活动应用屏的坐标倍率（超采样屏=hiScale，原生屏=1）。 */
     fun activeAppScale(): Float = if (composer?.isActiveAppHi() == true && appHiDisplayId >= 0) hiScale else 1f
 
+    private const val DASHBOARD_RAIL = "dashboard-cards"
     private val appRailLock = Any()
     private val appRail = ProjectedAppRailState()
     private data class DrawnRailOwner(val generation: Long, val display: Int)
@@ -476,13 +477,17 @@ object VirtualLauncher {
         val scene = appRail.scene ?: return false
         if (appContextRef == null || scene.display <= 0) return false
         appRail.expanded = expanded
-        renderer.setAppRail(true, expanded, railBufferIsFull(scene.display), appRail.generation)
+        renderer.setAppRail(true, expanded, railBufferIsFull(scene.display), appRail.generation, scene.key == DASHBOARD_RAIL)
         true
     }
 
     private fun railBufferIsFull(display: Int): Boolean {
         val scale = if (display == appHiDisplayId) hiScale else 1f
         return hintDisplaySize(display) == ((streamWidthPx * scale).toInt() to (streamHeightPx * scale).toInt())
+    }
+
+    private fun selectGridRail() {
+        if (dashboardMode && !mapFullscreen) selectAppRail(gridDisplayId, DASHBOARD_RAIL) else selectAppRail()
     }
 
     private fun selectAppRail(display: Int = -1, key: String? = null): Unit = synchronized(appRailLock) {
@@ -499,7 +504,7 @@ object VirtualLauncher {
         if (next != null) {
             if (display == mapDisplayId) resizeMapDisplay(true) else resizeAppDisplay(display, true)
         }
-        renderer.setAppRail(next != null, appRail.expanded, next != null && railBufferIsFull(display), appRail.generation)
+        renderer.setAppRail(next != null, appRail.expanded, next != null && railBufferIsFull(display), appRail.generation, key == DASHBOARD_RAIL)
     }
 
     /** Keep the application's density while supplying a larger real render target. */
@@ -530,17 +535,12 @@ object VirtualLauncher {
             else if (local != null) { local.resize(w, h, dpi); true } else false
         }.getOrDefault(false)
 
-    /** Touch and controller routing follow the rail in the last encoded frame. */
-    val dockOnRight: Boolean get() = composer?.drawnRightRail == true
-
     /** 应用区在输出画面中的矩形（顶部原点）——叠加卡片定位用。 */
     fun appAreaRect(): RectF? {
         if (streamWidthPx <= 0 || streamHeightPx <= 0) return null
         appRailFrame?.let { return RectF(it.contentLeft.toFloat(), it.contentTop.toFloat(), it.contentRight.toFloat(), it.contentBottom.toFloat()) }
         return if (dockAtBottom) {
             RectF(0f, 0f, streamWidthPx.toFloat(), appHeightPx.toFloat())
-        } else if (dockOnRight) {
-            RectF(0f, 0f, appAreaWidth.toFloat(), streamHeightPx.toFloat())
         } else {
             RectF(dockWidthPx.toFloat(), 0f, streamWidthPx.toFloat(), streamHeightPx.toFloat())
         }
@@ -557,6 +557,11 @@ object VirtualLauncher {
             mapDisplayId -> if (mapDisplayW > 0) mapDisplayW to mapDisplayH else null
             else -> null
         }
+
+    /** Use the last successful map resize as a pair, even if a later tile resize failed. */
+    internal fun appliedDashboardMapSize(): Pair<Int, Int>? = synchronized(appRailLock) {
+        if (mapDisplayId > 0 && dashboardMode && !mapFullscreen) hintDisplaySize(mapDisplayId) else null
+    }
 
     /** 挂/摘合成器上的叠加卡片。 */
     fun setOverlayCard(card: OverlayCard?) {
@@ -646,18 +651,10 @@ object VirtualLauncher {
                 .getSharedPreferences("settings", Context.MODE_PRIVATE)
                 .getFloat(PREF_KEY_DASH_SPLIT, DASH_SPLIT_DEFAULT_FRACTION)
                 .let(::clampDashSplitFraction)
-        if (dockAtBottom) {
-            val geom = dashSplitGeom(appHeightPx, dashSplitFraction)
-            mapTileWidth = appWidth - CARD_MARGIN_PX * 2
-            mapTileHeight = geom.tileLen
-            dashSplitPos = geom.splitCenter
-        } else {
-            val geom = dashSplitGeom(appWidth, dashSplitFraction)
-            mapTileWidth = geom.tileLen
-            mapTileHeight = appHeightPx - CARD_MARGIN_PX * 2
-            // 横屏应用区从 dock 右缘起（竖屏 x 原点即流原点，无偏移）
-            dashSplitPos = geom.splitCenter + dockWidthPx
-        }
+        val split = dashSplitGeom(splitMainLen(), dashSplitFraction)
+        mapTileWidth = if (dockAtBottom) totalWidth - CARD_MARGIN_PX * 2 else split.tileLen
+        mapTileHeight = if (dockAtBottom) split.tileLen else totalHeight - CARD_MARGIN_PX * 2
+        dashSplitPos = split.splitCenter
         // 横屏应用屏的密度选择（2026-10-11 实测标定）：
         // 竖屏锁定应用（如头条）在横屏屏上被系统 letterbox 成窄条窗口，窗口逻辑宽度
         // = 屏高px/letterbox宽高比，再由屏幕密度换算 dp。密度偏高 → 窗口只有 ~343dp，
@@ -972,17 +969,17 @@ object VirtualLauncher {
             // （Bad component name），两种写法都让 dock/grid 启动失败、车机黑屏
             // 0fps（2026-10-21 .rd 包实测）。绝对类名取自 Class 引用，随重构自动跟随。
             val selfPkg = context.packageName
-            val dockOk = startOn(dockDisplayId, "$selfPkg/${DockActivity::class.java.name}")
             gridDisplayId = if (appHiDisplayId >= 0) appHiDisplayId else appDisplayId
+            composer.requestActiveApp(appHiDisplayId >= 0)
+            val dockOk = startOn(dockDisplayId, "$selfPkg/${DockActivity::class.java.name}")
             val gridOk = startOn(gridDisplayId, "$selfPkg/${GridActivity::class.java.name}")
             synchronized(navigationStateLock) {
                 if (launchSession !== session) return false
                 if (dockOk && gridOk) ProjectionAppMobileData.start(context.applicationContext, session.generation)
                 appContextRef = context.applicationContext
             }
+            if (dashboardMode) selectGridRail()
             log("LAUNCHER: dock=$dockOk grid=$gridOk gridDisplay=$gridDisplayId")
-            // 桌面在超采样屏时默认活动屏 = 超采样屏（启动即显示桌面）
-            if (appHiDisplayId >= 0) composer.requestActiveApp(true)
             startShizukuHealer()
             // 暗幕组件就绪（常亮+暗幕功能；主界面开关控制启停）
             ScreenDimmer
@@ -1116,7 +1113,7 @@ object VirtualLauncher {
         val grid = if (gridDisplayId >= 0) gridDisplayId else appDisplayId
         val pkg = appContextRef?.packageName ?: return
         if (!allowed()) return
-        selectAppRail()
+        selectGridRail()
         Bg.run("go-grid") {
             if (!allowed() || launchSession !== session || presentationRequests.get() != presentation ||
                 (grid != gridDisplayId && grid != appDisplayId)
@@ -1166,7 +1163,7 @@ object VirtualLauncher {
         val presentation = presentationRequests.get()
         dashboardMode = dashboard
         if (leaveFullscreen) mapFullscreen = false
-        if (dashboard) selectAppRail()
+        if (dashboard || changed) selectGridRail()
         if (changed) notifyDashboard()
         if (leaveFullscreen) {
             notifyMapLayout()
@@ -1236,7 +1233,9 @@ object VirtualLauncher {
         if (mapDisplayId <= 0) return
         if (fullscreen) {
             selectAppRail(mapDisplayId, BaiduCruise.PACKAGE)
-        } else if (mapFullscreen) selectAppRail()
+        } else if (mapFullscreen) {
+            if (dashboardMode) selectAppRail(gridDisplayId, DASHBOARD_RAIL) else selectAppRail()
+        }
         if (mapFullscreen == fullscreen) {
             // Switching between full-screen map tasks does not otherwise cause a resize.
             if (fullscreen && appliedMapDpi != launchSession.baiduKeyboardLayout.density(mapDensityDpi, presentationRevision())) {
@@ -1292,7 +1291,7 @@ object VirtualLauncher {
         val geom =
             dashSplitGeom(
                 splitMainLen(),
-                (clamped - splitMainOffset() - CARD_MARGIN_PX - DASH_GAP_PX / 2f) / splitUsableLen(),
+                (clamped - CARD_MARGIN_PX - DASH_GAP_PX / 2f) / splitUsableLen(),
             )
         dashSplitPos = clamped
         dashSplitFraction = geom.fraction
@@ -1317,27 +1316,24 @@ object VirtualLauncher {
     fun dashSplitScreenPos(): Float = if (dashSplitPos < 0) -1f else dashSplitPos * gridScale()
 
     /** 把手中心·应用屏像素（应用区坐标系，已扣 dock 偏移；把手 DOWN 起点，<0=未 attach）。 */
-    fun dashHandleCenterScreen(): Float = if (dashSplitPos < 0) -1f else (dashSplitPos - splitMainOffset()) * gridScale()
+    fun dashHandleCenterScreen(): Float = if (dashSplitPos < 0) -1f else dashSplitPos * gridScale()
 
     /** 音乐卡内容侧起始·应用屏像素（横=左缘、竖=顶缘；<0=未 attach）。 */
     fun dashMusicStartScreen(): Int =
         if (dashSplitPos < 0) {
             -1
         } else {
-            ((dashSplitPos - splitMainOffset() + DASH_GAP_PX / 2f) * gridScale()).toInt()
+            ((dashSplitPos + DASH_GAP_PX / 2f) * gridScale()).toInt()
         }
 
     /** [previewDashSplit] 的应用屏像素入参版（把手拖动直调，内部换回流像素）。 */
     fun previewDashSplitScreen(centerScreen: Float) {
-        previewDashSplit(splitMainOffset() + centerScreen / gridScale().coerceAtLeast(1e-6f))
+        previewDashSplit(centerScreen / gridScale().coerceAtLeast(1e-6f))
     }
 
     /** [commitDashSplit] 的应用屏像素入参版；返回钳制后的把手中心（应用屏像素）。 */
     fun commitDashSplitScreen(centerScreen: Float): Float =
-        (
-            commitDashSplit(splitMainOffset() + centerScreen / gridScale().coerceAtLeast(1e-6f)) -
-                splitMainOffset()
-        ) * gridScale()
+        commitDashSplit(centerScreen / gridScale().coerceAtLeast(1e-6f)) * gridScale()
 
     /**
      * 触点是否落在分屏把手条内（流像素坐标）——TouchRouter 粘性路由判定用：
@@ -1357,11 +1353,8 @@ object VirtualLauncher {
         }
     }
 
-    /** 流坐标把手中心 → 应用区坐标系偏移（横屏减 dock 宽；竖屏 y 原点即流原点）。 */
-    private fun splitMainOffset(): Float = if (dockAtBottom) 0f else dockWidthPx.toFloat()
-
     /** 主轴可用长度 = 应用区主轴 − 两端边距 − 中缝宽（与 dashSplitGeom 同式）。 */
-    private fun splitUsableLen(): Int = (if (dockAtBottom) appAreaHeight else appAreaWidth) - CARD_MARGIN_PX * 2 - DASH_GAP_PX.toInt()
+    private fun splitUsableLen(): Int = splitMainLen() - CARD_MARGIN_PX * 2 - DASH_GAP_PX.toInt()
 
     /**
      * 钳制流坐标把手中心；未 attach 返回 null。
@@ -1371,7 +1364,7 @@ object VirtualLauncher {
     private fun clampDashSplitStream(streamPos: Float): Float? {
         val usable = splitUsableLen()
         if (usable <= 0) return null
-        val base = splitMainOffset() + CARD_MARGIN_PX + DASH_GAP_PX / 2f
+        val base = CARD_MARGIN_PX + DASH_GAP_PX / 2f
         val min = base + DASH_SPLIT_MIN_FRACTION * usable
         val max = base + DASH_SPLIT_MAX_FRACTION * usable
         return streamPos.coerceIn(min, max)
@@ -1962,11 +1955,8 @@ object VirtualLauncher {
             }
             // 合成器切到目标屏（超采样屏等其出帧再切；原生屏即时切换）
             composer?.requestActiveApp(targetDisplay == appHiDisplayId)
-            // A successful explicit launch already identifies the requested app and screen. The
-            // same foreground probe subsequently corrects this if Android shows another package.
-            composer?.requestRightRail(presentation, targetDisplay == appHiDisplayId, !dockAtBottom && component.packageName == NetEaseCarEdition.CAR)
             selectAppRail(targetDisplay, component.packageName)
-            checkNetEaseRail()
+            checkAppRailForeground()
             if (component.packageName in VideoBarControls.packages) {
                 composer?.let { target ->
                     if (videoMonitorGeneration.getAndSet(session.generation) != session.generation) {
@@ -2006,28 +1996,30 @@ object VirtualLauncher {
     /** 拼音排序键（设置页等外部列表按字母分组排序用）。 */
     fun sortKeyOf(label: String): String = pinyinKey(label)
 
-    @Volatile
-    private var appsCache: List<AppEntry>? = null
+    private val appCatalog = LauncherAppCache<AppEntry>()
 
-    /** 应用清单缓存（桌面与车机设置共享；安装/卸载广播时失效）。 */
-    fun cachedApps(context: Context): List<AppEntry> = appsCache ?: scanLaunchableApps(context).also { appsCache = it }
+    fun peekCachedApps(): List<AppEntry>? = appCatalog.entries
 
-    /**
-     * 仅读取共享缓存，**绝不扫描**：设置页等必须在主线程取列表的界面用这个，
-     * 缓存未命中时自行异步扫描（cachedApps 的同步兜底会把整页应用扫描压上 UI 线程）。
-     */
-    fun peekCachedApps(): List<AppEntry>? = appsCache
+    @androidx.annotation.MainThread
+    fun invalidateAppsCache() = appCatalog.invalidate()
 
-    /** 把外部线程扫描的结果纳入共享缓存（桌面扫描后设置页即可秒开）。 */
-    fun adoptAppsCache(apps: List<AppEntry>) {
-        if (appsCache == null) appsCache = apps
+    @androidx.annotation.MainThread
+    fun loadApps(context: Context, onReady: (List<AppEntry>?) -> Unit) {
+        val app = context.applicationContext
+        appCatalog.load({ done ->
+            Bg.run("launcher-apps") {
+                val started = android.os.SystemClock.elapsedRealtime()
+                val result = try {
+                    scanLaunchableApps(app)
+                } catch (error: Exception) {
+                    android.util.Log.w("VirtualLauncher", "启动应用列表暂不可用", error)
+                    null
+                }
+                logSink?.invoke("LAUNCHER: 应用清单扫描 count=${result?.size ?: -1} ms=${android.os.SystemClock.elapsedRealtime() - started}")
+                android.os.Handler(android.os.Looper.getMainLooper()).post { done(result) }
+            }
+        }, onReady)
     }
-
-    fun invalidateAppsCache() {
-        appsCache = null
-    }
-
-    fun launchableApps(context: Context): List<AppEntry> = scanLaunchableApps(context)
 
     private fun scanLaunchableApps(context: Context): List<AppEntry> {
         val pm = context.packageManager
@@ -2128,22 +2120,25 @@ object VirtualLauncher {
 
     private val ownContentResumes = java.util.concurrent.atomic.AtomicLong()
 
+    internal fun onGridWindowDrawn(display: Int, session: Long): Boolean =
+        display > 0 && isCurrentSession(session) && display == gridDisplayId &&
+            composer?.gridWindowDrawn(display == appHiDisplayId) == true
+
     internal fun onDeckContentResumed(display: Int, activity: String) {
         if (display > 0 && display == activeAppDisplayId() && !mapFullscreen) {
             // Returning to the dashboard can reconfigure a settings activity that is already
             // behind the grid. Its late resume must not reclaim the dashboard's display size.
             if (dashboardMode) {
-                if (activity == GridActivity::class.java.name) selectAppRail()
+                if (activity == GridActivity::class.java.name) selectGridRail()
                 return
             }
             // Multiple activities may be RESUMED on one virtual display after a resize. A hidden
             // grid receiving that callback must not shrink the foreground app and restart both pages.
             if (activity == GridActivity::class.java.name && railOwner != null) {
-                checkNetEaseRail()
+                checkAppRailForeground()
                 return
             }
             ownContentResumes.incrementAndGet()
-            composer?.requestRightRail(presentationRevision(), false, false)
             if (activity == GridActivity::class.java.name) selectAppRail() else selectAppRail(display, activity)
         }
     }
@@ -2151,7 +2146,7 @@ object VirtualLauncher {
     private val railProbeBusy = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** A media session or a phone task may continue playing behind another projected app. */
-    internal fun checkNetEaseRail() {
+    internal fun checkAppRailForeground() {
         val session = launchSession
         val renderer = composer ?: return
         if (dashboardMode || mapFullscreen || appContextRef == null) return
@@ -2161,7 +2156,7 @@ object VirtualLauncher {
         val expectedScene = synchronized(appRailLock) { appRail.scene } ?: return
         if (expectedScene.display != display) return
         if (display <= 0 || !railProbeBusy.compareAndSet(false, true)) return
-        Bg.run("music-rail") {
+        Bg.run("app-rail") {
             try {
                 val top = Shell.exec("dumpsys -t 1 activity activities | ${CarAppForeground.ACTIVITY_FILTER}", timeoutMs = 1500)
                 val foreground = if (top.ok && !top.output.contains("DUMP TIMEOUT"))
@@ -2183,7 +2178,6 @@ object VirtualLauncher {
                                     }
                                     selectAppRail(display, key)
                                 }
-                                renderer.requestRightRail(revision, display == appHiDisplayId, !dockAtBottom && pkg == NetEaseCarEdition.CAR)
                             }
                         }
                     }

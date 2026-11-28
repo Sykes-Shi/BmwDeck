@@ -81,7 +81,7 @@ class DirectAppCatalogTest {
     }
 
     @Test fun excludesServiceCoreAndCrossProfileIdentities() {
-        val self = "io.github.shaonialife.cardeck.bmwprobe"
+        val self = "io.github.shaonialife.cardeck.bmwprobe.compat"
         for (pkg in listOf(self, "io.github.shaonialife.cardeck", clash, "com.android.settings", "com.google.android.gms")) {
             assertFalse(DirectAppCatalog.eligibleOwner(pkg, 10200, 10100, self))
         }

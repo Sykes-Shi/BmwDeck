@@ -27,6 +27,7 @@ class AacLcEncoder(
     private val bitRate: Int = 192_000,
     /** 是否给每帧补 7 字节 ADTS 头（见 [AudioTuning.ADTS]）。 */
     private val wrapAdts: Boolean = false,
+    private val encoderName: String,
     private val log: (String) -> Unit,
 ) {
     companion object {
@@ -43,6 +44,13 @@ class AacLcEncoder(
         private const val AAC_PROFILE_LC = 2
 
         private const val MIME = "audio/mp4a-latm"
+
+        internal fun mediaFormat(sampleRate: Int, channels: Int, bitRate: Int): MediaFormat =
+            MediaFormat.createAudioFormat(MIME, sampleRate, channels).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, pcmBytes(channels))
+            }
 
         /**
          * 组 7 字节 ADTS 头（无 CRC）：MPEG-4 / AAC-LC / 对应采样率与声道数。
@@ -189,16 +197,8 @@ class AacLcEncoder(
         if (started) return true
         var created: MediaCodec? = null
         return try {
-            val format =
-                MediaFormat.createAudioFormat(MIME, sampleRate, channels).apply {
-                    setInteger(
-                        MediaFormat.KEY_AAC_PROFILE,
-                        MediaCodecInfo.CodecProfileLevel.AACObjectLC,
-                    )
-                    setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
-                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, inputFrameBytes)
-                }
-            created = MediaCodec.createEncoderByType(MIME)
+            val format = mediaFormat(sampleRate, channels, bitRate)
+            created = MediaCodec.createByCodecName(encoderName)
             created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             created.start()
             codec = created

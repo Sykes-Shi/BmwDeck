@@ -22,8 +22,7 @@ enum class AudioCodec {
  *    而它真正的媒体通路是 **`type=102`（MainHighAudio）+ `media` + AAC-LC 44.1k**
  *    （`0x400000`，bit22）——真 iPhone 的媒体音频就走这条。
  *
- * 所以候选必须是**跨流类型、跨编码**的多档，失败一档换下一档，并把结论按车机
- * 持久化（[AudioProfileMemory]）。
+ * 候选来自车机声明的媒体通路，按用户选择和手机编码器能力排列。
  */
 data class AudioProfile(
     /** audioType 原值（media / compatibility / default …），SETUP 里原样回给车机。 */
@@ -39,7 +38,7 @@ data class AudioProfile(
     /** 负载编码方式。 */
     val codec: AudioCodec = AudioCodec.PCM,
 ) {
-    /** 持久化记忆的键（含流类型与编码：同一 audioType/格式 在不同通路上完全不同）。 */
+    /** 用流类型、媒体类型、格式和编码识别重复候选。 */
     val key: String get() = "$streamType|${audioType.lowercase()}|$formatBit|${codec.name}"
 
     /** 日志用短标签。 */

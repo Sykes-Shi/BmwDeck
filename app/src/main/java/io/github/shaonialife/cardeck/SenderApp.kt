@@ -24,6 +24,7 @@ class SenderApp : Application() {
         // 都会让它被算进「历史」。
         DebugFileLog.markSessionStart(this)
         if (Application.getProcessName() == packageName) io.github.shaonialife.cardeck.net.ProjectionAppMobileData.recover(this)
+        if (Application.getProcessName() == packageName) io.github.shaonialife.cardeck.net.CarWifiAutoConnect.start(this)
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             Log.e(TAG, "未捕获异常（线程 ${thread.name}，已吞掉保进程）", throwable)

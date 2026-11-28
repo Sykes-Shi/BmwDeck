@@ -3,6 +3,7 @@ package io.github.shaonialife.cardeck.launcher
 import io.github.shaonialife.cardeck.media.NetEaseCarEdition
 
 import androidx.core.view.descendants
+import androidx.core.view.doOnPreDraw
 
 import android.content.Intent
 import android.graphics.Bitmap
@@ -37,8 +38,15 @@ import io.github.shaonialife.cardeck.util.Bg
  * 用户可在设置页勾选要显示的应用，返回桌面（onResume）即时刷新。
  */
 class GridActivity : CarAppearanceActivity() {
-    private val controllerFocus = CarControllerFocus()
+    private val musicAppConfirm = MusicAppConfirmRelease()
+    private val controllerFocus = CarControllerFocus { view, focused ->
+        if (view.id == R.id.dashMusicApps) {
+            if (focused) musicAppConfirm.focus(android.os.SystemClock.uptimeMillis(), VirtualLauncher.presentationRevision())
+            else musicAppConfirm.blur()
+        }
+    }
     private var cursorRevision = 0L
+    @Volatile private var musicChoiceRevision = 0L
 
     private fun controllerPage(page: Int): View? = (pager?.getChildAt(0) as? RecyclerView)
         ?.findViewHolderForAdapterPosition(page)?.itemView
@@ -51,12 +59,32 @@ class GridActivity : CarAppearanceActivity() {
         ) {
             if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK) {
                 if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                    controllerFocus.clear()
-                    VirtualLauncher.onHomePressed()
+                    if (!closeMusicApps(restoreFocus = true)) {
+                        controllerFocus.clear()
+                        VirtualLauncher.onHomePressed()
+                    }
                 }
                 return true
             }
             val current = pageView.currentItem
+            if (event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_CENTER) {
+                if (event.action == android.view.KeyEvent.ACTION_DOWN) musicAppConfirm.down(event.downTime)
+                if (event.action == android.view.KeyEvent.ACTION_UP && musicAppConfirm.release(
+                    event.downTime, event.eventTime, android.os.SystemClock.uptimeMillis(), VirtualLauncher.presentationRevision(),
+                    event.isCanceled || event.isLongPress || event.repeatCount > 0, android.view.ViewConfiguration.getLongPressTimeout().toLong(),
+                )) {
+                    val anchor = dashboardView?.findViewById<View>(R.id.dashMusicApps)
+                    if (mediaVisible && current == 0 && pageView.scrollState == ViewPager2.SCROLL_STATE_IDLE &&
+                        VirtualLauncher.dashboardMode && !VirtualLauncher.mapFullscreen && target == VirtualLauncher.activeAppDisplayId() &&
+                        anchor?.isActivated == true && anchor.isEnabled && anchor.isShown && anchor.getGlobalVisibleRect(android.graphics.Rect())
+                    ) {
+                        anchor.performClick()
+                        return true
+                    }
+                }
+            }
+            val picker = dashboardView?.findViewById<View>(R.id.dashMusicPicker)
+            if (current == 0 && picker?.isShown == true && controllerFocus.handle(event, picker)) return true
             val page = controllerPage(current)
             if (page != null) {
                 if (event.action == android.view.KeyEvent.ACTION_DOWN) cursorRevision++
@@ -110,6 +138,7 @@ class GridActivity : CarAppearanceActivity() {
 
     /** 应用清单缓存（每次 resume 重扫 packageManager 会拖慢回桌面——仅在首次载入时扫描）。 */
     private var appsCache: List<VirtualLauncher.AppEntry>? = null
+    private var awaitingApps = false
 
     /** 壁纸背景层（对齐全流画布的切片；版本变化时后台换图）。 */
     private var wallpaperView: ImageView? = null
@@ -213,8 +242,8 @@ class GridActivity : CarAppearanceActivity() {
             cropX = margin
             cropY = if (musicStart >= 0) musicStart else margin * 2 + (VirtualLauncher.mapTileHeight * scale).toInt()
         } else {
-            cropX = if (musicStart >= 0) musicStart + (VirtualLauncher.dockWidthPx * scale).toInt()
-                else ((VirtualLauncher.dockWidthPx + VirtualLauncher.appAreaWidth / 2 + CARD_MARGIN_PX / 2) * scale).toInt()
+            cropX = if (musicStart >= 0) musicStart
+                else ((VirtualLauncher.streamWidthPx / 2 + CARD_MARGIN_PX / 2) * scale).toInt()
             cropY = margin
         }
         val left = cropX.coerceIn(0, canvasWidth - 2)
@@ -397,6 +426,12 @@ class GridActivity : CarAppearanceActivity() {
 
     /** 仪表盘模式 → pager 位置同步（0=仪表盘，1+=桌面；已在目标位则不动）。 */
     private fun applyDashboardMode(dashboard: Boolean) {
+        wallpaperView?.let { view ->
+            val params = view.layoutParams as android.widget.FrameLayout.LayoutParams
+            val left = if (dashboard || VirtualLauncher.dockAtBottom) 0 else -(VirtualLauncher.dockWidthPx * VirtualLauncher.gridScale()).toInt()
+            if (params.leftMargin != left) { params.leftMargin = left; view.layoutParams = params }
+        }
+        if (!dashboard) closeMusicApps()
         if (dashboard) dashboardView?.let(::refreshNavigationActions)
         if (mediaVisible) renderMediaCard()
         val pager = findViewById<ViewPager2>(R.id.gridPager)
@@ -420,6 +455,63 @@ class GridActivity : CarAppearanceActivity() {
                 renderMediaCard()
             }
         }
+    }
+
+    private fun showMusicApps(panel: View) {
+        if (dashboardView !== panel || !VirtualLauncher.dashboardMode) return
+        val trigger = panel.findViewById<View>(R.id.dashMusicApps)
+        val rotary = trigger.isActivated
+        val revision = ++musicChoiceRevision
+        val grid = VirtualLauncher.gridDisplayId
+        val map = VirtualLauncher.mapDisplayId
+        val session = VirtualLauncher.sessionGeneration()
+        val navigation = VirtualLauncher.navigationRevision()
+        val picker = panel.findViewById<View>(R.id.dashMusicPicker)
+        controllerFocus.clear()
+        panel.findViewById<View>(R.id.dashMusicContent).visibility = View.INVISIBLE
+        picker.visibility = View.VISIBLE
+        var launching = false
+        val buttons = DashboardMusicApp.entries.map { app ->
+            val button = panel.findViewById<TextView>(app.button)
+            val target = app.launcher(this)
+            app.show(button, target, carPalette)
+            button.setOnClickListener {
+                if (target == null || launching || !ownsGridAction(grid, map) || !VirtualLauncher.dashboardMode) return@setOnClickListener
+                launching = true
+                button.text = "${app.label}\n正在打开…"
+                val attempt = ++musicChoiceRevision
+                Bg.run("dashboard-music-app") {
+                    if (attempt != musicChoiceRevision || !ownsGridAction(grid, map) || !VirtualLauncher.dashboardMode) return@run
+                    val ok = VirtualLauncher.launchApp(target, session, navigation)
+                    runOnUiThread {
+                        if (musicChoiceRevision != attempt || dashboardView !== panel) return@runOnUiThread
+                        if (ok) closeMusicApps() else {
+                            launching = false
+                            app.show(button, app.launcher(this@GridActivity), carPalette)
+                            if (button.isEnabled) button.text = "${app.label}\n打开失败，请重试"
+                        }
+                    }
+                }
+            }
+            button
+        }
+        if (rotary) picker.post {
+            if (musicChoiceRevision == revision && picker.isShown) {
+                controllerFocus.select(buttons.firstOrNull { it.isEnabled } ?: panel.findViewById(R.id.dashCloseMusicApps))
+            }
+        }
+    }
+
+    private fun closeMusicApps(restoreFocus: Boolean = false): Boolean {
+        val panel = dashboardView ?: return false
+        val picker = panel.findViewById<View>(R.id.dashMusicPicker)
+        if (picker.visibility != View.VISIBLE) return false
+        musicChoiceRevision++
+        controllerFocus.clear()
+        picker.visibility = View.GONE
+        panel.findViewById<View>(R.id.dashMusicContent).visibility = View.VISIBLE
+        if (restoreFocus) controllerFocus.select(panel.findViewById(R.id.dashMusicApps))
+        return true
     }
 
     private fun openCarPlayer(packageName: String?) {
@@ -470,6 +562,16 @@ class GridActivity : CarAppearanceActivity() {
         super.onCreate(savedInstanceState)
         LauncherActivityTracker.onCreated(this, VirtualLauncher.gridDisplayId)
         setContentView(R.layout.activity_grid)
+        val session = VirtualLauncher.sessionGeneration()
+        findViewById<View>(R.id.gridPager).doOnPreDraw { grid ->
+            val committed = Runnable {
+                if (VirtualLauncher.onGridWindowDrawn(grid.display?.displayId ?: -1, session)) {
+                    grid.postInvalidateOnAnimation()
+                }
+            }
+            if (grid.isHardwareAccelerated) grid.viewTreeObserver.registerFrameCommitCallback(committed)
+            else grid.post(committed)
+        }
 
         // 格子尺寸/行数按屏幕动态计算（布局关系在 XML，尺寸测量在代码）
         computeCellMetrics()
@@ -502,7 +604,7 @@ class GridActivity : CarAppearanceActivity() {
                                 canvasWidth,
                                 canvasHeight,
                             ).apply {
-                                if (VirtualLauncher.dockAtBottom) {
+                                if (VirtualLauncher.dockAtBottom || VirtualLauncher.dashboardMode) {
                                     // 竖屏车机：dock 在底部，桌面切片 = 画布顶部
                                     leftMargin = 0
                                     topMargin = 0
@@ -544,6 +646,7 @@ class GridActivity : CarAppearanceActivity() {
                         !VirtualLauncher.mapFullscreen
 
                 override fun onPageSelected(position: Int) {
+                    if (position != 0) musicAppConfirm.blur()
                     updateDots(position)
                 }
 
@@ -638,7 +741,13 @@ class GridActivity : CarAppearanceActivity() {
         tickHandler.post(mediaTick)
     }
 
+    override fun onPause() {
+        musicAppConfirm.blur()
+        super.onPause()
+    }
+
     override fun onStop() {
+        closeMusicApps()
         cursorRevision++
         controllerFocus.clear()
         mediaVisible = false
@@ -695,7 +804,26 @@ class GridActivity : CarAppearanceActivity() {
 
     /** 重新读取应用清单与桌面选择（首帧与每次回到桌面时调用）。 */
     private fun reload() {
-        val apps = VirtualLauncher.cachedApps(this)
+        val cached = VirtualLauncher.peekCachedApps()
+        if (cached != null) {
+            showAppPages(cached)
+            return
+        }
+        if (pages.isEmpty()) showAppPages(emptyList())
+        if (awaitingApps) return
+        awaitingApps = true
+        val session = VirtualLauncher.sessionGeneration()
+        val grid = VirtualLauncher.gridDisplayId
+        VirtualLauncher.loadApps(this) { apps ->
+            awaitingApps = false
+            if (apps == null || isFinishing || isDestroyed || !mediaVisible || display?.displayId != VirtualLauncher.gridDisplayId) return@loadApps
+            if (grid == VirtualLauncher.gridDisplayId && VirtualLauncher.isCurrentSession(session)) {
+                showAppPages(apps, updateGridOnly = true)
+            } else reload()
+        }
+    }
+
+    private fun showAppPages(apps: List<VirtualLauncher.AppEntry>, updateGridOnly: Boolean = false) {
         if (appsCache !== apps) {
             VirtualLauncher.replaceIconCache(apps.associate { it.component to it.icon })
             appsCache = apps
@@ -708,10 +836,22 @@ class GridActivity : CarAppearanceActivity() {
                 apps.filter { it.component.flattenToString() in selected }.forEach { add(Cell.App(it)) }
             }
         // 第 0 页 = 仪表盘，其后为桌面网格页：左右滑动即互相切换
+        val oldCount = pages.size
         pages = listOf(listOf<Cell>(Cell.Dashboard)) + cells.chunked(COLUMNS * rows)
 
         val current = pager?.currentItem ?: 0
-        pager?.adapter?.notifyDataSetChanged()
+        pager?.adapter?.let { adapter ->
+            if (updateGridOnly && oldCount > 0) {
+                // The scan completes while the user may be touching the dashboard or moving its rotary cursor.
+                // Only app pages (1 onwards) depend on the catalog.
+                val shared = minOf(oldCount, pages.size)
+                if (shared > 1) adapter.notifyItemRangeChanged(1, shared - 1)
+                if (pages.size > oldCount) adapter.notifyItemRangeInserted(oldCount, pages.size - oldCount)
+                if (pages.size < oldCount) adapter.notifyItemRangeRemoved(pages.size, oldCount - pages.size)
+            } else {
+                adapter.notifyDataSetChanged()
+            }
+        }
         rebuildDots()
         // 位置与仪表盘模式对账（home 键循环/应用启动会改 dashboardMode）：
         // 仅纠偏方向，不把停在桌面第 N 页的用户拽回第 1 页
@@ -768,6 +908,7 @@ class GridActivity : CarAppearanceActivity() {
         val panel: View,
     ) : RecyclerView.ViewHolder(container) {
         init {
+            bindMusicAppLayout(panel)
             val cover = panel.findViewById<View>(R.id.dashCoverFrame)
             val row = cover.parent as View
             row.addOnLayoutChangeListener { header, _, _, _, _, _, _, _, _ ->
@@ -782,6 +923,7 @@ class GridActivity : CarAppearanceActivity() {
         private var handle: DashSplitHandle? = null
 
         fun bind() {
+            if (dashboardView !== panel) closeMusicApps()
             dashboardView = panel
             refreshNavigationActions(panel)
             carPalette.media(itemView)
@@ -826,6 +968,8 @@ class GridActivity : CarAppearanceActivity() {
                 sendMediaCommand(TargetedMediaControls.Command.PLAY_PAUSE)
             }
             panel.findViewById<View>(R.id.dashOpenPlayer).setOnClickListener { openCarPlayer(dashboardMediaSnapshot?.pkg) }
+            panel.findViewById<View>(R.id.dashMusicApps).setOnClickListener { showMusicApps(panel) }
+            panel.findViewById<View>(R.id.dashCloseMusicApps).setOnClickListener { closeMusicApps(restoreFocus = it.isActivated) }
             panel.findViewById<View>(R.id.dashGoHome).setOnClickListener { openCommute(CommutePlace.HOME) }
             panel.findViewById<View>(R.id.dashGoWork).setOnClickListener { openCommute(CommutePlace.WORK) }
             bindSplitHandle(scale)
@@ -872,7 +1016,7 @@ class GridActivity : CarAppearanceActivity() {
                     centerScreen
                 } else {
                     // 兜底：应用区中线（与旧版固定分屏一致）
-                    ((if (portrait) VirtualLauncher.appAreaHeight else VirtualLauncher.appAreaWidth) / 2f) * scale
+                    ((if (portrait) VirtualLauncher.streamHeightPx else VirtualLauncher.streamWidthPx) / 2f) * scale
                 }
             // 音乐卡让位按视觉缝；把手按触达宽居中（比缝宽、压在两侧卡片上）
             val halfGap = DASH_GAP_PX / 2f * scale
@@ -1004,7 +1148,7 @@ class GridActivity : CarAppearanceActivity() {
         super.onDestroy()
     }
 
-    override fun onBackPressed() = Unit // 桌面不退出
+    override fun onBackPressed() { closeMusicApps(restoreFocus = true) }
 
     private companion object {
         const val COLUMNS = 4 // CarPlay 规格：强制 4 列

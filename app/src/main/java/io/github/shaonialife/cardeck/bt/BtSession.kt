@@ -17,6 +17,7 @@ internal fun Iap2LinkChannel.runSenderSession(
     onEndpoint: (Iap2SenderSession.CarPlayEndpoint) -> Unit,
     onWifiCredentials: (Iap2SenderSession.WifiConfiguration) -> Unit,
     onEndpointUpdate: (Iap2SenderSession.CarPlayEndpoint) -> Unit,
+    peerAddress: String?,
 ) {
     val session =
         Iap2SenderSession(
@@ -25,12 +26,12 @@ internal fun Iap2LinkChannel.runSenderSession(
             resolveBluetoothMac(context, log),
             DeviceIdentity.deviceName(context),
             onWifiCredentials,
-            onEndpointUpdate,
+            { update -> onEndpointUpdate(update.copy(bluetoothPeerAddress = peerAddress)) },
             // MFi 挑战长度按车机身份持久化（省掉 20B 静默 6 秒的试探）
             context.applicationContext,
         )
     val endpoint = session.run(timeoutMillis)
-    onEndpoint(endpoint)
+    onEndpoint(endpoint.copy(bluetoothPeerAddress = peerAddress))
     // Phase 2 过渡：保持控制通道存活记录配件消息；AirPlay 配对由 onEndpoint 回调发起
     session.pumpIncomingForever()
 }

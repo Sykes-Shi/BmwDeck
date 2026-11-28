@@ -6,9 +6,10 @@
     <ImageView android:id="@+id/dashWallpaper" android:layout_width="match_parent" android:layout_height="match_parent" android:importantForAccessibility="no" android:scaleType="fitXY" />
     <View android:id="@+id/dashArtworkBackdrop" android:layout_width="match_parent" android:layout_height="match_parent" android:importantForAccessibility="no" />
     <View android:id="@+id/dashScrim" android:layout_width="match_parent" android:layout_height="match_parent" />
-    <LinearLayout android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
+    <LinearLayout android:id="@+id/dashMusicContent" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
         <ScrollView android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:fillViewport="true" android:scrollbars="none">
         <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:paddingHorizontal="12dp" android:paddingTop="12dp">
+            <LinearLayout android:id="@+id/dashMusicHeader" android:layout_width="match_parent" android:layout_height="48dp" android:gravity="center_vertical">
             <TextView
                 android:id="@+id/dashOpenPlayer"
                 android:layout_width="wrap_content"
@@ -25,6 +26,16 @@
                 android:fontFamily="sans-serif-medium"
                 android:textColor="@color/car_text"
                 android:textSize="18sp" />
+            <Space android:layout_width="0dp" android:layout_height="1dp" android:layout_weight="1" />
+            <TextView
+                android:id="@+id/dashMusicApps"
+                android:layout_width="wrap_content" android:layout_height="48dp" android:minWidth="48dp"
+                android:paddingHorizontal="12dp" android:gravity="center" android:singleLine="true"
+                android:drawableStart="@drawable/ic_music_apps" android:drawablePadding="6dp"
+                android:text="音乐应用" android:contentDescription="选择音乐应用"
+                android:fontFamily="sans-serif-medium" android:textSize="15sp"
+                android:clickable="true" android:focusable="true" />
+            </LinearLayout>
             <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:gravity="center_vertical">
                 <FrameLayout android:id="@+id/dashCoverFrame" android:layout_width="84dp" android:layout_height="84dp" android:background="@drawable/bg_car_media_surface">
                     <TextView android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:text="♪" android:textSize="34sp" android:textColor="@color/car_text_muted" android:importantForAccessibility="no" />
@@ -130,6 +141,7 @@
             </io.github.shaonialife.cardeck.launcher.DashboardNavigationStrip>
         </io.github.shaonialife.cardeck.launcher.DashboardControlFooter>
     </LinearLayout>
+    <include layout="@layout/view_dashboard_music_apps" />
     </FrameLayout>
     <LinearLayout android:id="@+id/dashMapUnavailable" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:gravity="center" android:padding="16dp" android:background="@drawable/bg_car_media_surface" android:visibility="gone">
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center" android:text="需要百度地图汽车版" android:textSize="20sp" android:textStyle="bold" android:textColor="@color/car_text" />

@@ -72,6 +72,8 @@ class Iap2SenderSession(
         val advertisedFeatures: Long? = null,
         /** This receiver's legacy Wi-Fi handoff needs its ctrl invitation before discovery-based pairing. */
         val preferCtrlInvitation: Boolean = false,
+        /** Local RFCOMM identity supplied by the transport, not data advertised by the remote. */
+        val bluetoothPeerAddress: String? = null,
     )
 
     private val parser = Iap2Csm.Parser()

@@ -64,6 +64,7 @@ class AudioSender(
     /** Null while BMW is handling its other phone. Equal epochs identify uninterrupted media. */
     private val mediaEpoch: () -> Long? = { 0L },
     compensatePhoneWake: Boolean = false,
+    private val aacEncoderName: String? = null,
 ) {
     private val captureMode = AudioCaptureMode
 
@@ -279,7 +280,13 @@ class AudioSender(
 
             // AAC 通路先把编码器立起来：编不出来就没必要采集（也避免「有包无声」的假象）
             if (codec == AudioCodec.AAC_LC) {
-                val encoder = AacLcEncoder(sampleRate, CHANNELS, wrapAdts = adtsFrames, log = log)
+                val encoder = AacLcEncoder(
+                    sampleRate,
+                    CHANNELS,
+                    wrapAdts = adtsFrames,
+                    encoderName = requireNotNull(aacEncoderName) { "AAC 编码器尚未选定" },
+                    log = log,
+                )
                 if (!encoder.start()) {
                     stop()
                     return false

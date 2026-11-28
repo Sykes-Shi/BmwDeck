@@ -9,7 +9,6 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import io.github.shaonialife.cardeck.R
 import io.github.shaonialife.cardeck.launcher.VirtualLauncher
-import io.github.shaonialife.cardeck.util.Bg
 
 /** 设置面板宿主：页内轻提示（车机=页内 Toast 视图；手机=系统 Toast）。 */
 interface SettingsToastHost {
@@ -23,24 +22,22 @@ interface SettingsToastHost {
 abstract class SettingsPanelFragment : Fragment() {
     var apps: List<VirtualLauncher.AppEntry> = emptyList()
         private set
+    private var viewRevision = 0L
 
     /** 清单就绪回调（主线程；缓存命中时同步回调）。 */
     protected fun loadApps(onReady: () -> Unit) {
-        val appContext = requireContext().applicationContext
-        VirtualLauncher.peekCachedApps()?.takeIf { it.isNotEmpty() }?.let {
-            apps = it
-            onReady()
-            return
-        }
-        Bg.run("apps-scan") {
-            val scanned = VirtualLauncher.launchableApps(appContext)
-            VirtualLauncher.adoptAppsCache(scanned)
-            requireActivity().runOnUiThread {
-                if (!isAdded || isDetached) return@runOnUiThread
-                apps = scanned
+        val revision = viewRevision
+        VirtualLauncher.loadApps(requireContext()) { scanned ->
+            if (revision == viewRevision && isAdded && !isDetached) {
+                apps = scanned.orEmpty()
                 onReady()
             }
         }
+    }
+
+    override fun onDestroyView() {
+        viewRevision++
+        super.onDestroyView()
     }
 
     /** 应用清单列表的通用装配：LayoutManager + 字母导航条 + 异步装载（含 loading 占位）。 */

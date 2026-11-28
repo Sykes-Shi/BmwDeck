@@ -6,9 +6,9 @@ import io.github.shaonialife.cardeck.airplay.AirPlayClient
 import io.github.shaonialife.cardeck.airplay.BmwControlIapCompatibility
 import io.github.shaonialife.cardeck.airplay.BmwRequestUiRecoveryPolicy
 import io.github.shaonialife.cardeck.airplay.PairVerifyClient
-import io.github.shaonialife.cardeck.audio.AudioCompatibilityPolicy
+import io.github.shaonialife.cardeck.audio.AudioCodec
+import io.github.shaonialife.cardeck.audio.CompatAudioPrefs
 import io.github.shaonialife.cardeck.audio.AudioProfile
-import io.github.shaonialife.cardeck.audio.AudioProfileMemory
 import io.github.shaonialife.cardeck.audio.AudioSender
 import io.github.shaonialife.cardeck.audio.AudioTuning
 import io.github.shaonialife.cardeck.bt.BtProfiles
@@ -379,33 +379,6 @@ object SessionController {
     @Volatile
     var audioEnabledForSession: Boolean = false
 
-    /**
-     * 内部音频档位排序：启用时把非 media 档（compatibility 等）排前面，与采音方式无关。
-     * 2026-10-19 Honda HFT 实测——media 档只声明 44.1k，该车机音频通路只吃得下 48k，
-     * 走默认档会「上线几秒后整车机拆链」。
-     */
-    @Volatile
-    var audioPreferCompat: Boolean = false
-
-    /** 本轮真正用上的音频档位（拆链归因与记忆回写用；null = 本次没有音频）。 */
-    @Volatile
-    private var activeAudioProfile: AudioProfile? = null
-
-    /** 音频档位记忆的键（车机身份文本，见 [AirPlayClient.receiverIdentity]）。 */
-    @Volatile
-    private var activeAudioReceiverKey: String = ""
-
-    /** 音频通道真正开始推流的时刻（uptimeMillis）；0 = 未开始。 */
-    @Volatile
-    private var activeAudioStartedAt: Long = 0L
-
-    /**
-     * 音频「存活窗口」（ms）：超过它才认为该档位可用。
-     * 依据 2026-10-19 实测：拆链发生在音频起流后 6.5s；取 20s 留足车机音频通路初始化
-     * 与首个欠载周期的余量。
-     */
-    private const val AUDIO_PROFILE_PROBE_MS = 20_000L
-
     /** 会话建立互斥（端点交接 → 配对 → 推流全程只允许一条）。 */
     val sessionStarting = AtomicBoolean(false)
 
@@ -420,12 +393,39 @@ object SessionController {
     @Volatile
     var connectCancelled: Boolean = false
 
-    /**
-     * 当前连接阶段的一句话提示（英雄卡副标题用，详细过程看日志）。
-     * 由各阶段显式设置；null 时 UI 显示默认文案。
-     */
+    /** Current phone-side observation for this run; a manual stop clears it. */
     @Volatile
-    var phaseHint: String? = null
+    internal var connectionProgress: ConnectionProgress? = null
+        private set
+
+    private val progressLock = Any()
+
+    internal fun visibleConnectionProgress() = connectionProgress?.showingControlChannel(
+        bluetoothClient?.hasControlChannel == true || bluetoothServer?.hasControlChannel == true,
+    )
+
+    private fun reportProgress(stage: ConnectionStage, detail: String) {
+        val changed = synchronized(progressLock) {
+            val before = connectionProgress ?: return
+            if (connectCancelled) return
+            connectionProgress = before.at(stage, detail, android.os.SystemClock.elapsedRealtime())
+            stage != before.stage
+        }
+        if (changed) appendLog("连接阶段：${stage.title}")
+    }
+
+    private fun previousProjection(context: Context, address: String?): Boolean {
+        if (address == null) return false
+        val key = projectionHistoryKey(address) ?: return false
+        return context.getSharedPreferences("sent_picture_receivers", Context.MODE_PRIVATE).getBoolean(key, false) ||
+            io.github.shaonialife.cardeck.net.CarWifiAutoConnect.hasProjectionHistory(context, address)
+    }
+
+    private fun rememberProjectedReceiver(context: Context, address: String?) {
+        projectionHistoryKey(address)?.let {
+            context.getSharedPreferences("sent_picture_receivers", Context.MODE_PRIVATE).edit().putBoolean(it, true).apply()
+        }
+    }
 
     /** 取消「连接中」：停链路 + 置取消标志，卡在错误网络/等待回连时用户可主动脱身。 */
     fun cancelConnecting(context: Context) {
@@ -436,7 +436,6 @@ object SessionController {
         // 不在热点网段时连热点 IP），finally 遥遥无期——用户显式取消即强制解锁，
         // 否则英雄卡永久「正在连接」（旧流程产出已被 retireSession 清理，无冲突）
         sessionStarting.set(false)
-        phaseHint = "已取消连接"
     }
 
     /**
@@ -493,7 +492,7 @@ object SessionController {
                             val ssid = lostSsid.ifBlank { "未知" }
                             endpointBrowser?.stop()
                             boundCarSsid = null
-                            phaseHint = "等待车机重新连接（$ssid）"
+                            reportProgress(ConnectionStage.WIFI, "车机热点已断开，等待重新连接")
                             uiHintSink?.invoke("车机 Wi-Fi 请求已失效，正在等待下一轮连接")
                             appendLog(">>> 车机热点 \"$ssid\" 的请求已失效，下一轮握手会重新核对热点")
                         }
@@ -570,15 +569,24 @@ object SessionController {
      * 「启动连接」主体（权限检查由 Activity 完成后调用）：前台保活服务 + 双向蓝牙。
      * 幂等：已有会话时 BT 组件的 start() 自行短路，不会双开。
      */
-    fun startConnection(context: Context) {
+    @Volatile private var targetAtConnectionStart: String? = null
+
+    fun startConnection(context: Context, automatic: Boolean = false) {
         if (ShizukuGate.state(context) != ShizukuGate.State.READY || !CarInputClient.isReady()) {
             appendLog("SHIZUKU: 触控服务未接通，已阻止启动；请在手机端重试准备")
             return
         }
+        targetAtConnectionStart = TargetDevicePrefs.get(context)?.address
         val connectionEpoch = wifiJoins.activate(VpnCoexistencePrefs.isEnabled(context))
         connectCancelled = false
         endpointCallbacks.activate()
-        phaseHint = "蓝牙就绪，等待车机回连…"
+        synchronized(progressLock) {
+            connectionProgress = ConnectionProgress(
+                ConnectionStage.BLUETOOTH, "等待车机蓝牙建立连接",
+                android.os.SystemClock.elapsedRealtime(), previousProjection(context, targetAtConnectionStart), automatic,
+            )
+        }
+        appendLog("连接阶段：等蓝牙 · ${connectionProgress?.origin}")
         when (
             ShizukuGate
                 .state(context)
@@ -639,7 +647,7 @@ object SessionController {
         // 配对中绝不能断——DiPlay 在隧道 iAP2 就绪前看到 RFCOMM 断开即判
         // bring-up failed 并拆整轮无线栈（含推流中的 AirPlay 会话，2026-10-16 实测）。
         detachActiveBtSessions()
-        phaseHint = null
+        synchronized(progressLock) { connectionProgress = null }
         CarPlayService
             .stop(context)
         bluetoothServer?.stop()
@@ -753,7 +761,7 @@ object SessionController {
         }
         ssidSink?.invoke(wifi.ssid)
         lastWifiPsk = wifi.passphrase
-        phaseHint = "拿到车机热点凭据，绑定 WiFi…"
+        reportProgress(ConnectionStage.WIFI, "拿到车机热点凭据，绑定 WiFi…")
         appendLog(">>> 拿到车机热点凭据（0x5703）——立即绑定 WiFi + 广播 _carplay-ctrl")
         // ctrl 广播已在 startConnection 时发布（catplay：连接前保持发布能力在线）。
         // 这里登记 SSID 并让注册对齐一次（手机若已手动连在车机热点上、Shizuku 不可用
@@ -859,7 +867,7 @@ object SessionController {
         if (!isWifiJoinCurrent(flight)) return null
         val hasFallback = alreadyAssociated(wifi.ssid, shellReady)
         val receiver = selectedCtrlReceiver()
-        phaseHint = "正在加入车机热点 ${wifi.ssid}…（用于车机投屏）"
+        reportProgress(ConnectionStage.WIFI, "正在加入车机热点 ${wifi.ssid}…（用于车机投屏）")
         appendLog(">>> 以应用专属网络加入 \"${wifi.ssid}\"（投屏绑定本进程，其它应用联网由系统及 VPN 决定）")
         val result = synchronized(wifiBindLock) {
             if (!isWifiJoinCurrent(flight)) return@synchronized WifiCarPlayConnector.JoinResult.Unavailable
@@ -883,7 +891,7 @@ object SessionController {
                 connector.currentNetwork == joined.network
             ) {
                 boundCarSsid = wifi.ssid
-                phaseHint = "已加入车机热点"
+                reportProgress(ConnectionStage.WIFI, "车机热点已连，正在登记投屏服务")
                 ctrlAdvertiser?.ensureForNetwork(wifi.ssid, force = true, network = joined.network)
                 appendLog(">>> WiFi 已加入车机热点，ctrl 广播已重新注册，等待车机 ctrl 邀请")
                 joined
@@ -993,13 +1001,13 @@ object SessionController {
             }
 
             false -> {
-                phaseHint = "已取消——连接车机热点需要开启 WLAN"
+                reportProgress(ConnectionStage.ACTION, "已取消——连接车机热点需要开启 WLAN")
                 appendLog("WIFI: 用户取消——自动加入中止（WiFi 未开启）")
                 return false
             }
 
             null -> {
-                phaseHint = "WiFi 未开启——连接车机热点需要开启 WLAN"
+                reportProgress(ConnectionStage.ACTION, "WiFi 未开启——连接车机热点需要开启 WLAN")
                 appendLog("WIFI: 弹窗无人应答——自动加入中止（WiFi 未开启）")
                 return false
             }
@@ -1007,7 +1015,7 @@ object SessionController {
         var waited = 0
         while (shellWifiDisabled() && waited < WLAN_WAIT_TIMEOUT_MS && isWifiJoinCurrent(flight)) {
             if (waited == 0) {
-                phaseHint = "等待打开 WLAN（最长 120 秒，取消连接可中止）"
+                reportProgress(ConnectionStage.ACTION, "等待打开 WLAN（最长 120 秒，取消连接可中止）")
                 appendLog("WIFI: 等待用户打开 WLAN（最长 120 秒，取消连接可中止）")
             }
             if (!waitWifiJoin(flight, 2_000)) return false
@@ -1017,7 +1025,7 @@ object SessionController {
         val stillDisabled = shellWifiDisabled()
         if (!isWifiJoinCurrent(flight)) return false
         if (stillDisabled) {
-            phaseHint = "WiFi 未开启——无法连接车机热点"
+            reportProgress(ConnectionStage.ACTION, "WiFi 未开启——无法连接车机热点")
             appendLog("WIFI: 等待超时 WiFi 仍未开启——自动加入中止，请打开 WLAN 后重新连接")
             return false
         }
@@ -1039,7 +1047,7 @@ object SessionController {
             )
             if (!isWifiJoinCurrent(flight)) return null
             if (answer == null && reuseConnectedCarWifi(wifi.ssid, shellReady, flight) == null) {
-                phaseHint = "本次热点连接已结束，可重新连接"
+                reportProgress(ConnectionStage.ACTION, "本次热点连接已结束，可重新连接")
             }
             return answer
         }
@@ -1078,7 +1086,7 @@ object SessionController {
                     positive = "手动连接",
                     negative = "结束本次尝试",
                 ))
-                if (manual == false && isWifiJoinCurrent(flight)) phaseHint = "本次热点连接已结束，可重新连接"
+                if (manual == false && isWifiJoinCurrent(flight)) reportProgress(ConnectionStage.ACTION, "本次热点连接已结束，可重新连接")
                 manual == true
             },
             joinManually = { manualJoinCarWifi(wifi, flight) },
@@ -1092,7 +1100,7 @@ object SessionController {
         if (!isWifiJoinCurrent(flight)) return
         copyHotspotPsk(wifi.passphrase, flight)
         openWlanSettings(flight)
-        phaseHint = "请在 WLAN 设置中连接 ${wifi.ssid}…"
+        reportProgress(ConnectionStage.ACTION, "请在 WLAN 设置中连接 ${wifi.ssid}…")
         appendLog(
             "WIFI: 用户选择手动连接——等待 WLAN 连上 \"${wifi.ssid}\"（最长 120 秒）；" +
                 "注意：手动连接会把该热点保存为系统网络，若它没有互联网可能影响移动数据",
@@ -1104,7 +1112,7 @@ object SessionController {
             if (reuseConnectedCarWifi(wifi.ssid, true, flight) != null) return
         }
         if (!isWifiJoinCurrent(flight)) return
-        phaseHint = "尚未连接 ${wifi.ssid}——自动加入已中止"
+        reportProgress(ConnectionStage.ACTION, "尚未连接 ${wifi.ssid}——自动加入已中止")
         appendLog("WIFI: 手动连接等待超时——自动加入中止")
     }
 
@@ -1120,7 +1128,7 @@ object SessionController {
     ) {
         if (!isWifiJoinCurrent(flight)) return
         if (!shellReady) {
-            phaseHint = "手机不在车机热点——请到 WLAN 设置加入 ${wifi.ssid}"
+            reportProgress(ConnectionStage.ACTION, "手机不在车机热点——请到 WLAN 设置加入 ${wifi.ssid}")
             appendLog(
                 ">>> 手机不在车机热点 \"${wifi.ssid}\" 且 Shizuku 未就绪（无法自动加入）——" +
                     "请到 系统设置>WLAN 手动加入（密码可点「去连接」复制）",
@@ -1146,13 +1154,13 @@ object SessionController {
             return
         }
         if (choice == null) {
-            phaseHint = "未能加入车机热点——请重新连接"
+            reportProgress(ConnectionStage.ACTION, "未能加入车机热点——请重新连接")
             appendLog("WIFI: 弹窗无人应答——自动加入中止")
             return
         }
         if (!wifiJoins.rememberRoute(flight, WifiJoinOwnership.RouteChoice.SYSTEM_WIFI)) return
         if (reuseConnectedCarWifi(wifi.ssid, shellReady, flight) != null) return
-        phaseHint = "正在自动加入车机热点 ${wifi.ssid}…"
+        reportProgress(ConnectionStage.WIFI, "正在自动加入车机热点 ${wifi.ssid}…")
         appendLog(">>> 按用户选择，经 Shizuku 连接系统热点 \"${wifi.ssid}\"")
         if (!isWifiJoinCurrent(flight)) return
         val security =
@@ -1162,14 +1170,14 @@ object SessionController {
                 .exec("cmd wifi connect-network ${shellQuote(wifi.ssid)} $security", 10_000L)
         if (!isWifiJoinCurrent(flight)) return
         if (!result.ok) {
-            phaseHint = "自动加入热点失败——请到 WLAN 设置加入 ${wifi.ssid}"
+            reportProgress(ConnectionStage.ACTION, "自动加入热点失败——请到 WLAN 设置加入 ${wifi.ssid}")
             appendLog(
                 "WIFI: connect-network 失败（${result.output.take(80).ifEmpty { "exit=${result.exitCode}" }}）" +
                     "——请到 系统设置>WLAN 手动加入（密码可点「去连接」复制）",
             )
             return
         }
-        phaseHint = "正在加入车机热点 ${wifi.ssid}…若被切回原 WiFi，请在 WLAN 中手动连接"
+        reportProgress(ConnectionStage.WIFI, "正在加入车机热点 ${wifi.ssid}…若被切回原 WiFi，请在 WLAN 中手动连接")
         appendLog("WIFI: connect-network 已发起（自动保存网络，等待切换…）")
         // 系统切换是异步的（断开当前网/扫描/关联/DHCP，2-10 秒）：轮询 SSID 确认。
         repeat(20) {
@@ -1187,7 +1195,7 @@ object SessionController {
             if (!waitWifiJoin(flight, 800)) return
         }
         if (!isWifiJoinCurrent(flight)) return
-        phaseHint = "未能在热点驻留——请到 WLAN 设置手动连接 ${wifi.ssid}"
+        reportProgress(ConnectionStage.ACTION, "未能在热点驻留——请到 WLAN 设置手动连接 ${wifi.ssid}")
         uiHintSink?.invoke("未能在热点驻留——请到 WLAN 设置中主动连接 ${wifi.ssid}")
         appendLog(
             ">>> WiFi 自动加入超时（可能被系统切回原 WiFi）——" +
@@ -1231,7 +1239,7 @@ object SessionController {
                 (!allowSystemWifi || wifiJoins.mayReuseSystemWifi(flight) { connector.hasIndependentInternet(expected) })
             if (bound) {
                 boundCarSsid = ssid
-                phaseHint = "已加入车机热点"
+                reportProgress(ConnectionStage.WIFI, "车机热点已连，正在登记投屏服务")
                 ctrlAdvertiser?.ensureForNetwork(ssid, force = true, network = expected)
                 appendLog(if (allowSystemWifi) ">>> 已复用车机 WLAN（允许系统热点），等待车机 ctrl 邀请"
                     else ">>> 已复用仅供本地连接的车机热点，等待车机 ctrl 邀请")
@@ -1358,6 +1366,7 @@ object SessionController {
         epoch: WifiJoinOwnership.Epoch,
         endpoint: Iap2SenderSession.CarPlayEndpoint,
         receiver: Long?,
+        waitingHint: String,
     ) {
         val connector = wifiConnector
         val network = connector?.currentNetwork?.takeIf { sessionAttempts.matches(attempt, it) }
@@ -1366,8 +1375,11 @@ object SessionController {
         val countAtEnd = invitations?.count ?: 0
         sessionAttempts.cancel()
         retireSessionResources()
-        phaseHint = "投屏已结束，等待宝马重新连接"
-        if (connector == null || network == null || advertiser == null || invitations == null || receiver == null) return
+        if (connector == null || network == null || advertiser == null || invitations == null || receiver == null) {
+            reportProgress(ConnectionStage.BLUETOOTH, "投屏已结束，等待车机重新连接")
+            return
+        }
+        reportProgress(ConnectionStage.INVITATION, waitingHint)
         Bg.run("bmw-stream-reconnect") {
             fun connectionCurrent() = !connectCancelled && wifiJoins.isCurrent(epoch) &&
                 wifiConnector === connector && connector.currentNetwork == network && boundCarSsid == endpoint.ssid &&
@@ -1400,6 +1412,11 @@ object SessionController {
                 }
                 Thread.sleep(200)
             }
+            synchronized(wifiBindLock) {
+                if (stillWaiting()) {
+                    reportProgress(ConnectionStage.ACTION, "等待车机邀请已超时，可在车机「移动设备」中重新选这部手机")
+                }
+            }
         }
     }
 
@@ -1428,9 +1445,14 @@ object SessionController {
         } else emptySet()
         val selectedReceiver = if (preferCtrlInvitation) selectedCtrlReceiver() else null
         val timeoutMillis = if (recoveringBmw) BMW_RECOVERY_INVITE_WAIT_MS else CTRL_INVITE_WAIT_MS
+        if (!isCurrent() || connectCancelled) return false
         if (recoveringBmw) {
-            phaseHint = "车机 Wi-Fi 已恢复，等待宝马重新邀请…"
+            reportProgress(ConnectionStage.INVITATION, "车机 Wi-Fi 已恢复，等待宝马重新邀请…")
             appendLog("CTRL: MGU 热点请求恢复，最多等 ${timeoutMillis / 1000} 秒接收本轮邀请")
+        } else if (preferCtrlInvitation) {
+            reportProgress(ConnectionStage.INVITATION, "车机热点已连，等待本轮 CarPlay 邀请")
+        } else {
+            reportProgress(ConnectionStage.SESSION, "正在等待车机投屏服务")
         }
         val deadline = android.os.SystemClock.uptimeMillis() + timeoutMillis
         val startedAt = android.os.SystemClock.uptimeMillis()
@@ -1455,7 +1477,25 @@ object SessionController {
                 )
                 return true
             }
-            val discovered = endpointBrowser?.awaitEndpoint(0) != null
+            val service = endpointBrowser?.awaitEndpoint(0)
+            val discovered = service != null
+            // The MGU can invite before Android hands us the final Wi-Fi interface. Trust the
+            // peer address only when Android independently reports the service on this exact
+            // Network and the acknowledged invitation names the selected BMW. Recovery after
+            // a lost network or ended stream still requires its original, local-address checks.
+            if (!recoveringBmw && selectedReceiver != null && invites > 0 && service != null &&
+                android.os.Build.VERSION.SDK_INT >= 33
+            ) {
+                val peer = service.host as? java.net.Inet4Address
+                if (peer != null && isCurrent() && invitations?.takeFromDiscoveredReceiver(
+                        android.os.SystemClock.elapsedRealtime(), selectedReceiver, peer,
+                        wifiConnector?.currentNetwork?.networkHandle, service.network?.networkHandle,
+                    ) == true
+                ) {
+                    appendLog("CTRL: 已在当前车机网络核对提前邀请的车机身份和来源，开始配对（${android.os.SystemClock.uptimeMillis() - startedAt}ms）")
+                    return true
+                }
+            }
             if (discovered && !preferCtrlInvitation) {
                 appendLog(
                     "CTRL: 已发现 _airplay._tcp（未收到邀请，旧机型行为）——直接连接 AirPlay",
@@ -1488,7 +1528,13 @@ object SessionController {
                 return false
             }
         }
-        appendLog("CTRL: ${timeoutMillis}ms 未收到邀请——按超时继续连接（可能车机走旧发现路径）")
+        val service = endpointBrowser?.awaitEndpoint(0)
+        val discoveryNetwork = if (android.os.Build.VERSION.SDK_INT >= 33) service?.network?.networkHandle else null
+        val diagnosis = invitations?.describePending(
+            android.os.SystemClock.elapsedRealtime(), carAddresses, selectedReceiver, service?.host as? java.net.Inet4Address,
+            wifiConnector?.currentNetwork?.networkHandle, discoveryNetwork,
+        ) ?: "invite=unavailable"
+        appendLog("CTRL: 等待 ${timeoutMillis}ms 后按超时继续连接（$diagnosis）")
         return false
     }
 
@@ -1544,24 +1590,35 @@ object SessionController {
             appendLog("AUDIO: 会话已变化或视频尚未启动，跳过本次音频启动")
             return false
         }
+        val compat = client.compatAudio
+        fun report(message: String, alert: Boolean = false) {
+            if (!isLiveSession()) return
+            CompatAudioPrefs.report(context, compat, message)
+            appendLog("AUDIO: $message")
+            if (alert) uiHintSink?.invoke(message)
+        }
         if (!audioEnabledForSession) {
+            report("本次连接选择了仅画面")
             appendLog("AUDIO: 本次连接未开启车机侧声音（「启动连接」弹窗选择）——仅推视频")
             return false
         }
         // 初次连接与授权回调可能同时到达；共用锁及此检查避免重复 SETUP/RECORD/发送器。
         if (audioSender?.isRunning == true) return true
         if (sharedSecret == null) {
+            report("本次连接缺少音频所需的配对密钥，继续显示画面", alert = true)
             // 明文会话（et=NONE）没有共享密钥可派生 DataStream 输出密钥：
             // 推出去的 RTP 车机无法解密。宁可不推，也不要制造「有包无声」的假象。
             appendLog("AUDIO: 明文会话（未配对）无共享密钥——跳过音频通道")
             return false
         }
         if (host == null) {
+            report("未取得车机音频地址，继续显示画面", alert = true)
             appendLog("AUDIO: 无接收端可用地址，跳过音频通道")
             return false
         }
         val projection = CarPlayService.mediaProjection
         if (projection == null) {
+            report("请在连接声音设置中允许本次共享，授权后可继续开启声音", alert = true)
             appendLog(
                 "AUDIO: 缺少本次投屏授权——音频通道未启动。" +
                     "在手机「连接声音」的设置中申请本次共享授权即可补启声音；断开连接会结束本次授权",
@@ -1572,50 +1629,36 @@ object SessionController {
             isLiveSession() && audioEnabledForSession && CarPlayService.mediaProjection === projection
 
         var pendingSender: AudioSender? = null
-        var metadataPublished = false
         fun discardAttempt() {
             val sender = pendingSender ?: return
             sender.stop()
             if (audioSender === sender) audioSender = null
-            // 启动入口串行；只有本次发布过的归因信息才可清理，不覆盖其他调用的状态。
-            if (metadataPublished) {
-                activeAudioProfile = null
-                activeAudioReceiverKey = ""
-                activeAudioStartedAt = 0L
-                metadataPublished = false
-            }
         }
         return try {
-            // 车机身份 → 只用于「本车机哪些音频档位踩过雷」的持久化记忆。
             val identity = client.receiverIdentity()
-            // 音频封装参数已定案（见 AudioTuning），不再提供切换
             val tuning = AudioTuning.RAW_SPF
-            val remembered = AudioProfileMemory.load(context.applicationContext, identity)
-            val entry = AudioCompatibilityPolicy.entryForSession(identity, remembered)
-            if (!AudioCompatibilityPolicy.allowDurationAttribution(identity) && !remembered.isEmpty) {
-                appendLog("AUDIO: BMW 旧音频兼容记录不参与本次排序——按车机当前声明协商，保留原记录")
+            val candidates = client.audioCandidates()
+            val encoders = candidates.filter { it.codec == AudioCodec.AAC_LC }
+                .map { it.sampleRate }
+                .distinct()
+                .associateWith(CompatAudioPrefs::aacEncoderName)
+            val ordered = compat.order(candidates, compat.head.resolve(identity), CompatAudioPrefs.phoneFor(compat)) { rate ->
+                encoders[rate] != null
             }
-            if (entry.disabled) {
-                // 以前「全部档位都导致拆链」会自动退成只推视频，并要用户去弹窗里手点
-                // 「清除记忆」。现在音频通路已换成 AAC-LC 且实测能稳定跑满 147s，
-                // 旧结论不再可信：用户既然主动选了「开启声音」，就直接清记忆重试。
-                AudioProfileMemory.clearAll(context.applicationContext)
-                appendLog("AUDIO: 本车机（$identity）有「全部档位拆链」的旧记忆，已自动清除并重试")
-            }
-            val candidates = client.audioCandidates(preferCompat = audioPreferCompat)
-            val ordered = AudioProfileMemory.order(candidates, entry)
             if (ordered.isEmpty()) {
+                val requested = compat.mode.codec
+                val reason = when {
+                    candidates.isEmpty() -> "车机未声明可用的立体声媒体格式"
+                    requested != null && candidates.none { it.codec == requested } ->
+                        "车机未声明所选格式（${compat.mode.label}）"
+                    else -> "手机缺少本次所需的 AAC 编码器"
+                }
+                report("$reason，继续显示画面", alert = true)
                 appendLog("AUDIO: 没有可用音频档位（候选=${candidates.map { it.label }}）——仅推视频")
                 return false
             }
-            appendLog(
-                "AUDIO: 音频档位候选=${ordered.map { it.label }}" +
-                    "（本车机记忆：${AudioProfileMemory.describe(entry)}；" +
-                    "封装=${tuning.detail}）",
-            )
-            // SETUP 失败不会扰动会话（车机只是不接这条流的请求），所以本会话内就把候选
-            // 试完，不必等下一次连接。这一点对当前场景很关键：102/AAC-LC 与 100/PCM 是
-            // 两条完全不同的通路，前者不被接受时应当立刻退到后者，而不是让用户白连一次。
+            appendLog("AUDIO: 音频档位候选=${ordered.map { it.label }}（封装=${tuning.detail}）")
+            // Retry the remaining candidates allowed by this profile in this session.
             var chosen: AudioProfile? = null
             var streamInfo: AirPlayClient.AudioStreamInfo? = null
             for (candidate in ordered) {
@@ -1627,22 +1670,12 @@ object SessionController {
                     streamInfo = result
                     break
                 }
-                // SETUP 被拒不等于「车机不兼容」：可能只是资源仲裁/网络抖动，
-                // 不能据此把整台车机的音频判死（置 disabled 只认「拆链」证据）。
-                if (AudioCompatibilityPolicy.allowDurationAttribution(identity)) {
-                    AudioProfileMemory.recordRejected(
-                        context.applicationContext,
-                        identity,
-                        candidate.key,
-                        ordered.map { it.key }.toSet(),
-                        markExhausted = false,
-                    )
-                }
                 appendLog("AUDIO: 档位 ${candidate.label} 协商失败——本会话继续试下一档")
             }
             val profile = chosen
             val audio = streamInfo
             if (profile == null || audio == null) {
+                report("车机未接受本次音频候选，继续显示画面。可调整音频模式后重连。", alert = true)
                 appendLog("AUDIO: 全部候选档位协商失败（共 ${ordered.size} 档）——本次仅推视频")
                 return false
             }
@@ -1662,6 +1695,7 @@ object SessionController {
                     controlPort = audio.controlPort,
                     mediaEpoch = client::currentMediaEpoch,
                     compensatePhoneWake = BmwControlIapCompatibility.matches(identity),
+                    aacEncoderName = encoders[profile.sampleRate],
                 )
             val activated =
                 io.github.shaonialife.cardeck.audio.AudioActivationSequence.afterSetup(
@@ -1680,91 +1714,32 @@ object SessionController {
                     stop = { sender.stop() },
                 )
             if (!activated) {
+                report("车机音频激活或手机音频捕获未启动，继续显示画面。请检查共享授权后重连。", alert = true)
                 discardAttempt()
                 false
             } else {
-                // 发送器在本地完成启动后才发布，退休不会与其半初始化过程并发 stop。
-                activeAudioProfile = profile
-                activeAudioReceiverKey = identity
-                activeAudioStartedAt = android.os.SystemClock.uptimeMillis()
-                metadataPublished = true
+                // Publish only the sender that has successfully started for this session.
                 audioSender = sender
                 if (!isCurrentActivation()) {
                     discardAttempt()
                     false
                 } else {
+                    val fallback = compat.mode.codec?.let { it != profile.codec } == true
+                    val codec = if (profile.codec == AudioCodec.PCM) "PCM" else "AAC-LC"
+                    val rate = if (profile.sampleRate == 48_000) "48" else "44.1"
+                    val summary = "车机已接受 $codec · $rate kHz，手机音频发送已启动"
+                    val message = if (fallback) "${compat.mode.label} 不可用，已回退。$summary" else summary
+                    report(message, alert = fallback)
                     true
                 }
             }
         } catch (error: Exception) {
+            report("本次音频启动出错，继续显示画面。可更换音频模式后重连。", alert = true)
             appendLog("AUDIO: 通道启动异常 - ${error.message}")
             discardAttempt()
             false
         }
     }
-
-    /**
-     * 会话结束时的**音频拆链归因**（2026-10-19 Honda HFT / Alpine 实测新增）。
-     *
-     * 现象：选了「视频+音频」后会话能建立、视频也正常，但音频起流约 6s 后车机把整条
-     * AirPlay 会话拆掉（`EVENT: 读取结束 - Connection reset`），只推视频则稳定。
-     * 车机侧不会告诉我们「哪一档音频不兼容」，只能用存活时间反推：
-     *  - 音频起流后**没跑满** [AUDIO_PROFILE_PROBE_MS] 就整链被拆 → 判该档位不兼容，
-     *    记入本车机名单（全部档位都被判死则置 disabled，下次直接只推视频）；
-     *  - 跑满了 → 记为该档位可用，下次连接直接首选。
-     *
-     * 注意只在「确实起过音频」时归因；纯视频会话结束不做任何记忆改写。
-     */
-    private fun attributeAudioTeardown() {
-        val profile = activeAudioProfile ?: return
-        val startedAt = activeAudioStartedAt
-        val identity = activeAudioReceiverKey
-        val lived = if (startedAt > 0) android.os.SystemClock.uptimeMillis() - startedAt else -1L
-        // 本轮记忆很快失效：下次连接重新按最新记忆选档
-        activeAudioProfile = null
-        activeAudioStartedAt = 0L
-        if (startedAt == 0L || identity.isBlank()) return
-        // BMW 14:30 实测未完成控制握手却被按 19s 误记为音频不兼容；下一轮
-        // 传输超过一分钟但采样全零。存活时长不再用于改写该车的兼容记录。
-        if (!AudioCompatibilityPolicy.allowDurationAttribution(identity)) {
-            appendLog("AUDIO: BMW 音频会话结束，持续 ${lived / 1000}s——保留原兼容记录；实际声音待实测确认")
-            return
-        }
-        val ctx = appContext?.applicationContext
-        if (lived >= AUDIO_PROFILE_PROBE_MS) {
-            AudioProfileMemory.recordWorking(ctx, identity, profile.key)
-            appendLog("AUDIO: 档位 ${profile.label} 存活 ${lived / 1000}s——记为本车机可用档位")
-            return
-        }
-        val allKeys = audioCandidateKeys(identity)
-        AudioProfileMemory.recordRejected(ctx, identity, profile.key, allKeys)
-        val after = AudioProfileMemory.load(ctx, identity)
-        appendLog(
-            "AUDIO: ⚠ 档位 ${profile.label} 起流 ${lived / 1000}s 后整条会话被车机拆掉——" +
-                "判定为本车机不兼容档位（已记入名单）。" +
-                if (after.disabled) {
-                    "全部档位均不兼容：下次连接将自动只推视频（车机侧无声音）。"
-                } else {
-                    "下次点「启动连接」会自动换用下一档。"
-                },
-        )
-        uiHintSink?.invoke(
-            if (after.disabled) {
-                "本车机音频不兼容，下次连接将自动只推视频"
-            } else {
-                "该音频档位导致断开，已记录；重连会自动换档"
-            },
-        )
-    }
-
-    /** 该车机上「所有可能用到的档位键」——用于判断是否已全部试穿。 */
-    private fun audioCandidateKeys(identity: String): Set<String> =
-        runCatching {
-            val client = currentClient ?: return@runCatching emptySet()
-            val preferred = client.audioCandidates(preferCompat = audioPreferCompat).map { it.key }
-            val alternate = client.audioCandidates(preferCompat = !audioPreferCompat).map { it.key }
-            (preferred + alternate).toSet()
-        }.getOrDefault(emptySet())
 
     /**
      * 端点补全：优先吸收 mDNS 解析出的地址，再决定是否等待/兜底。
@@ -1788,7 +1763,7 @@ object SessionController {
         val needPort = effective.airPlayPort <= 0
         if (!needHost && !needPort) return effective
 
-        phaseHint = "mDNS 解析车机地址…"
+        reportProgress(ConnectionStage.SESSION, "正在查找热点中的车机服务")
         appendLog(">>> [$source] 0x4301 端点不完整（port=${effective.airPlayPort} ips=${effective.ipAddresses}），取 mDNS 车机 _airplay._tcp…")
         // 用常驻发现器的缓存（绑网时已开始后台发现，通常此时已命中）。
         // 此前现起一次发现并硬重试 3×6s：车机 mDNS 稳定时白等，不稳定时又拖满 18s。
@@ -2051,6 +2026,8 @@ object SessionController {
         val wifiEpoch = wifiJoins.currentEpoch() ?: return
         if (connectCancelled || !isCurrent()) return
         val receiverAtStart = selectedCtrlReceiver()
+        val targetForAutoWifi = targetAtConnectionStart?.takeIf { it.equals(endpoint.bluetoothPeerAddress, ignoreCase = true) }
+        val compatAudio = CompatAudioPrefs.forTarget(context, targetForAutoWifi)
         // 冗余端点防护：接收端控制器（DiPlay 实测）在我们配对推流后才完成既有的
         // RFCOMM 重连并重发 0x4301。此时重启配对会 retireSession 掉健康会话
         // （编码器 stop 竞态 = 「连上后自动断开」循环的根因）。推流中的端点一律忽略；
@@ -2080,11 +2057,18 @@ object SessionController {
                 "本轮车机网络已失效或配对已被替换"
             }
         }
+        if (targetAtConnectionStart == null && previousProjection(context, endpoint.bluetoothPeerAddress)) {
+            synchronized(wifiBindLock) {
+                if (attemptActive()) synchronized(progressLock) {
+                    connectionProgress = connectionProgress?.copy(returning = true)
+                }
+            }
+        }
         appendLog(
             ">>> [$source] 拿到接收端热点：SSID=${endpoint.ssid}；" +
                 "密码=${if (endpoint.passphrase.isEmpty()) "(空)" else "已获取"}",
         )
-        phaseHint = "蓝牙已连上车机，解析热点地址…"
+        reportProgress(ConnectionStage.WIFI, "已收到车机连接信息，正在核对热点")
         ssidSink?.invoke(endpoint.ssid)
         // 诊断（老车机排查必看）：地址是 IPv4 还是只有 IPv6、TXT features 是否声明配对能力。
         // 奥迪 4xxx 两种「连不上」都源于这里——旧版日志里完全没有这两项。
@@ -2144,7 +2128,7 @@ object SessionController {
                 }
             }
             if (!ready) {
-                phaseHint = "手机不在车机热点——请到 WLAN 设置加入 ${endpoint.ssid}"
+                reportProgress(ConnectionStage.ACTION, "手机不在车机热点——请到 WLAN 设置加入 ${endpoint.ssid}")
                 appendLog(">>> [$source] 手机当前不在该热点——请到 设置>WLAN 加入 \"${endpoint.ssid}\" 后断开重连")
                 finishStart()
                 return@proceed
@@ -2208,7 +2192,7 @@ object SessionController {
                     // does not run while we are waiting for a local Android service.
                     if (!CarInputClient.isReady() || ShizukuGate.state(context) != ShizukuGate.State.READY) {
                         val waiting = "正在接回手机的 Shizuku；若服务已停止，请在 Shizuku 中启动，BmwDeck 会继续连接"
-                        phaseHint = waiting
+                        reportProgress(ConnectionStage.ACTION, waiting)
                         appendLog("MODE: 车机网络已就绪，等待桌面服务重新接通")
                         uiHintSink?.invoke(waiting)
                         val ready = CarInputClient.awaitReady(context, 45_000L) {
@@ -2217,7 +2201,7 @@ object SessionController {
                         requireAttempt()
                         if (!ready || ShizukuGate.state(context) != ShizukuGate.State.READY) {
                             val hint = displayStartupHint(context)
-                            phaseHint = hint
+                            reportProgress(ConnectionStage.ACTION, hint)
                             uiHintSink?.invoke(hint)
                             appendLog("MODE: 桌面服务未就绪，本轮未开始投屏；$hint")
                             return@run
@@ -2264,6 +2248,7 @@ object SessionController {
                                 }
                             },
                         ).also { created ->
+                            created.compatAudio = compatAudio
                             val endSnapshotTaken = java.util.concurrent.atomic.AtomicBoolean(false)
                             created.onControlReadEnded = ended@{
                                 if (currentClient !== created || !sessionAttempts.owns(attempt)) return@ended
@@ -2300,7 +2285,7 @@ object SessionController {
                         // 只有仍持有本轮网络的任务才能发布 client；旧任务不得退役下一轮。
                         currentClient = client
                         BtSessionGate.sessionActive = true
-                        phaseHint = "AirPlay 配对中…"
+                        reportProgress(ConnectionStage.SESSION, "AirPlay 配对中…")
                     }
                     drainPendingEndpoint(client)
                     // pre-HomeKit 老车机（CarPlay 210.81 时代，奥迪 4xxx 固件）在
@@ -2381,7 +2366,7 @@ object SessionController {
                             pairingUnsupported = client.pairingUnsupported,
                         ).usePlainSession
                     if (plainSession) {
-                        phaseHint = "建立明文会话…"
+                        reportProgress(ConnectionStage.SESSION, "正在和车机建立投屏会话")
                         appendLog(
                             "AIRPLAY: 配对不可用（${if (client.pairingUnsupported) "接收端不支持" else "配对失败"}）" +
                                 "——改用 et=NONE 明文会话 + AES-CTR 屏幕流（catplay 接收端分类 1/2）",
@@ -2395,7 +2380,7 @@ object SessionController {
                     // keys 是 lambda 内的可变捕获变量：Kotlin 无法智能转换，先固化成不可变值。
                     val pairedKeys = keys
                     if (pairedKeys != null || plainSession) {
-                        phaseHint = if (pairedKeys != null) "配对完成，建立 CarPlay 会话…" else "建立明文会话…"
+                        reportProgress(ConnectionStage.SESSION, "正在和车机建立投屏会话")
                         if (pairedKeys != null) {
                             appendLog(
                                 "AIRPLAY: ✓ 配对完成 writeKey=" +
@@ -2681,7 +2666,7 @@ object SessionController {
                                         val params = command["params"] as? Map<*, *>
                                         val data = params?.get("data") as? ByteArray
                                         if (data == null) {
-                                            appendLog("EVENT: iAPSendMessage 无 data（params=$params）")
+                                            appendLog("EVENT: iAPSendMessage 缺少有效数据")
                                         } else {
                                             iapEventMessageCount++
                                             client.onIapEventBytes(data)
@@ -2776,7 +2761,7 @@ object SessionController {
                                 val tunnel = client.runIapTunnel(sessionKey)
                                 tunnel?.onIapMessage = { frame ->
                                     // 触摸证据采集：先全量记录，格式确认后接 TouchRouter
-                                    if (frame.messageId != 0x0000) {
+                                    if (frame.messageId != 0x0000 && frame.messageId != io.github.shaonialife.cardeck.iap2.VehicleLocationObservation.LOCATION_REPORT) {
                                         val hex = frame.body.joinToString(" ") { "%02x".format(it) }
                                         appendLog(
                                             "TUNNEL: rx 0x${frame.messageId.toString(16)} " +
@@ -2848,6 +2833,7 @@ object SessionController {
                                         (420f * minOf(streamW, streamH) / 540f)
                                             .toInt()
                                             .coerceIn(120, 1680)
+                                    val autoWifiNetwork = attempt.network
                                     sessionVideoSender =
                                         VideoSender(
                                             host = host,
@@ -2859,6 +2845,18 @@ object SessionController {
                                             log = { line -> appendLog(line) },
                                             keepAliveWithStats = setup.keepAliveSendStatsAsBody,
                                             firstPictureGrantSince = { uiRecoveryClient.firstPictureGrantSince },
+                                            onFirstPicture = {
+                                                if (!connectCancelled && currentClient === uiRecoveryClient && sessionAttempts.active(attempt)) {
+                                                    rememberProjectedReceiver(context, endpoint.bluetoothPeerAddress)
+                                                    appendLog("连接阶段：手机已送出首帧")
+                                                }
+                                                val network = autoWifiNetwork
+                                                if (targetForAutoWifi != null && network != null) {
+                                                    io.github.shaonialife.cardeck.net.CarWifiAutoConnect.pictureSent(
+                                                        context.applicationContext, network, endpoint.ssid, targetForAutoWifi,
+                                                    ) { !connectCancelled && currentClient === uiRecoveryClient && sessionAttempts.matches(attempt, network) }
+                                                }
+                                            },
                                             onEnded = ended@{
                                                 synchronized(wifiBindLock) {
                                                     if (connectCancelled || client.cancelled || !sessionAttempts.active(attempt) ||
@@ -2866,17 +2864,17 @@ object SessionController {
                                                     // 会话真实结束：解除静默降噪（客户端恢复探测/重连）
                                                     appendLog(">>> CarPlay 会话结束（推流终止）——恢复蓝牙探测")
                                                     appContext?.let { io.github.shaonialife.cardeck.net.ProjectionAppMobileData.stop(it, VirtualLauncher.sessionGeneration()) }
-                                                    attributeAudioTeardown()
                                                     if (isBmw) {
                                                         val noPicture = sessionVideoSender?.framesSentTotal == 0L
-                                                        endBmwStream(attempt, wifiEpoch, endpoint, receiverAtStart)
+                                                        val hint = if (noPicture) "本轮未送出首页画面，等待车机重新邀请"
+                                                            else "投屏已结束，等待车机重新邀请"
+                                                        endBmwStream(attempt, wifiEpoch, endpoint, receiverAtStart, hint)
                                                         if (noPicture) {
-                                                            val hint = "首页画面未送出，等待宝马重新邀请；可在车机的移动设备中重新选择本手机"
-                                                            phaseHint = hint
-                                                            uiHintSink?.invoke(hint)
+                                                            uiHintSink?.invoke("首页画面未送出，可在车机「移动设备」中重新选这部手机")
                                                         }
                                                         return@ended
                                                     }
+                                                    reportProgress(ConnectionStage.BLUETOOTH, "投屏已结束，等待车机重新连接")
                                                     BtSessionGate.sessionActive = false
                                                     // 车机掉线类结束（无用户断开操作）：暗幕必须收掉。
                                                     // 这条路径不经过 retireSession（VirtualLauncher 仍挂着），
@@ -2905,8 +2903,7 @@ object SessionController {
                                                     ) return@reconnect
                                                     appendLog("BMW-SCREEN: 用户确认重新连接投屏，保留车机 Wi-Fi，等待新的连接邀请")
                                                     io.github.shaonialife.cardeck.net.ProjectionAppMobileData.stop(context, VirtualLauncher.sessionGeneration())
-                                                    endBmwStream(attempt, wifiEpoch, endpoint, receiverAtStart)
-                                                    phaseHint = "等待宝马重新邀请，可在 iDrive 点选这部手机连接"
+                                                    endBmwStream(attempt, wifiEpoch, endpoint, receiverAtStart, "等待宝马重新邀请，可在 iDrive 点选这部手机连接")
                                                 }
                                             }
                                         }
@@ -2952,7 +2949,7 @@ object SessionController {
                                             // 应用启动时只挂触摸探针，避免「会话早断了、手机过一会儿还是变暗」。
                                             requireAttempt()
                                             if (ok) {
-                                                phaseHint = "车机桌面已就绪，正在送出首页画面…"
+                                                reportProgress(ConnectionStage.PICTURE, "手机桌面已就绪，正在送出第一帧")
                                                 if (isBmw) CarShortcutLearning.onProjectionStarted(context, VirtualLauncher.sessionGeneration())
                                                 ScreenDimmer.setSessionActive(true)
                                             }
@@ -2962,7 +2959,7 @@ object SessionController {
                                     if (videoStarted != true) {
                                         requireAttempt()
                                         val hint = displayStartupHint(context)
-                                        phaseHint = hint
+                                        reportProgress(ConnectionStage.ACTION, hint)
                                         uiHintSink?.invoke(hint)
                                         appendLog("MODE: 未启动桌面视频，结束本轮会话；$hint")
                                         return@run
@@ -2977,7 +2974,7 @@ object SessionController {
                             // AirPlayClient.runSetup 的 deviceID 说明）。主动关闭控制通道：
                             // 否则接收端要等约 45s 视频超时才拆 BT 链路，用户只看到
                             // 「连上之后自动断开」，无从判断是会话建立失败。
-                            phaseHint = "接收端拒绝了会话建立（SETUP 未通过）"
+                            reportProgress(ConnectionStage.ACTION, "接收端拒绝了会话建立（SETUP 未通过）")
                             appendLog("AIRPLAY: 会话建立失败——主动关闭控制通道，本轮结束")
                             uiHintSink?.invoke("接收端拒绝了会话建立（SETUP）——请查看日志中的 deviceID 提示")
                             runCatching { client.close() }
@@ -2991,6 +2988,10 @@ object SessionController {
                         // 旧 worker 的迟到 finally 不得释放新一轮门闸或清理新虚拟屏。
                         if (sessionAttempts.owns(attempt)) {
                             if (!sessionAttempts.matches(attempt, wifiConnector?.currentNetwork) || videoSender?.isRunning != true) {
+                                if (sessionAttempts.active(attempt) && isCurrent() &&
+                                    connectionProgress?.stage in setOf(ConnectionStage.SESSION, ConnectionStage.PICTURE, ConnectionStage.INVITATION)) {
+                                    reportProgress(ConnectionStage.ACTION, "投屏会话已结束，可在车机「移动设备」中重新选这部手机")
+                                }
                                 sessionAttempts.cancel()
                                 retireSessionResources()
                             }

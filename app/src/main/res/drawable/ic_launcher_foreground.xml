@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 图标前景：圆角屏幕 + 播放三角（车机投屏意象） -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
@@ -7,12 +6,17 @@
     android:viewportHeight="108">
 
     <path
-        android:pathData="M26,34 A8,8 0 0 1 34,26 L74,26 A8,8 0 0 1 82,34 L82,74 A8,8 0 0 1 74,82 L34,82 A8,8 0 0 1 26,74 Z"
-        android:strokeColor="#7EE3A0"
-        android:strokeWidth="4"
-        android:fillColor="#00000000" />
-
+        android:fillColor="#F2F4F2"
+        android:pathData="M33.4,34.8 H56.4 C70.6,34.8 79.1,42.2 77.2,54.8 C75.2,67.3 65.5,73.3 51,73.3 H29 L33.8,66 H51.9 C62,66 68.2,62.1 69.7,54.5 C71.1,46.5 65.7,42.2 56.4,42.2 H38.1 Z" />
     <path
-        android:pathData="M47,43 L67,54 L47,65 Z"
-        android:fillColor="#7EE3A0" />
+        android:fillColor="#91D9FF"
+        android:fillType="evenOdd"
+        android:pathData="M35.9,45.1 L45.1,45.9 Q48.6,46.2 48.2,49.6 L46.9,58.5 Q46.5,61.7 43.4,62.4 L37.7,63.4 Q34.6,63.9 33.1,61.1 C31,56.8 30.8,51.5 32.3,47.3 Q33.1,44.8 35.9,45.1 Z M36,48.5 Q35.5,48.4 35.3,49.3 C34.4,52.4 34.7,56.4 36.1,59.6 Q36.5,60.4 37.3,60.2 L42.5,59.2 Q43.6,59 43.7,57.9 L44.8,49.4 Z" />
+    <path
+        android:fillColor="#91D9FF"
+        android:fillType="evenOdd"
+        android:pathData="M54.1,46 L61.7,45.2 Q64.6,44.9 65,47.5 C65.9,52 63.6,57.7 60.5,61.2 Q59.1,63 56.6,62.7 L52.9,62.1 Q49.7,61.6 50,58.6 L51,49.4 Q51.3,46.3 54.1,46 Z M54.4,49.3 L53.4,58.2 Q53.3,58.8 53.9,58.9 L57,59.4 Q57.7,59.6 58.4,58.8 C60.8,55.9 62.2,51.8 61.9,48.6 Z" />
+    <path
+        android:fillColor="#65A9D1"
+        android:pathData="M39.9,48.5 L41.7,48.7 L40.1,60.2 L38.3,60.6 Z M57.1,48.6 L58.9,48.5 L57.2,60.1 L55.4,59.9 Z" />
 </vector>

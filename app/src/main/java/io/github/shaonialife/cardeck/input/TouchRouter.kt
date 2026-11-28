@@ -9,6 +9,8 @@ import io.github.shaonialife.cardeck.launcher.resolveCardGesture
 import io.github.shaonialife.cardeck.launcher.settings.DisplayPrefs
 import io.github.shaonialife.cardeck.render.AppRailFrame
 import io.github.shaonialife.cardeck.render.CARD_MARGIN_PX
+import io.github.shaonialife.cardeck.render.DASH_GAP_PX
+import io.github.shaonialife.cardeck.render.DashboardTile
 import io.github.shaonialife.cardeck.render.VideoBarControls
 import io.github.shaonialife.cardeck.shizuku.CarInputClient
 
@@ -47,6 +49,7 @@ object TouchRouter {
     private var pressedPresentation = -1L
     private var pressedSession = -1L
     private var pressedMapFullscreen: Boolean? = null
+    private var pressedDashboardMapSize: Pair<Int, Int>? = null
     private var discardUntilUp = false
     private val contactOwner = TouchContactOwner()
     private var failStreak = 0
@@ -115,8 +118,8 @@ object TouchRouter {
         }
         val px = (contact.xPixels * coordScaleX).toInt().coerceAtLeast(0)
         val py = (contact.yPixels * coordScaleY).toInt().coerceAtLeast(0)
-        val rightRail = VirtualLauncher.dockOnRight
         val rail = VirtualLauncher.appRailFrame
+        val rightRail = rail?.rightDock == true
         if (pressed && (rightRail != pressedRightRail || pressedRailFrame != rail)) {
             cancelPointer(contact.down)
             return
@@ -200,6 +203,7 @@ object TouchRouter {
         var localX = 0
         var localY = 0
         var routedToMap = false
+        var dashboardMapSize: Pair<Int, Int>? = null
         // 分屏把手粘性路由：按下落在把手条内 → 整条触摸流固定路由应用屏（Grid 所在屏）
         // 直至抬起。快拖时把手落后手指、坐标会越出把手条（甚至越过地图 tile 边缘），
         // 按坐标逐帧改判会跨屏重注（pointerUp 应用屏 + pointerDown 地图屏），掐断拖拽
@@ -207,7 +211,38 @@ object TouchRouter {
         val handlePin =
             splitHandlePressed ||
                 (contact.down && !pressed && launcher.dashHandleHit(px.toFloat(), py.toFloat()))
-        if (rail != null) {
+        if (rail?.dashboard == true) {
+            if (!launcher.isAppRailCurrent(rail) || !launcher.dashboardMode || launcher.mapFullscreen ||
+                rail.displayId != launcher.gridDisplayId || rail.displayId != launcher.activeAppDisplayId()) {
+                cancelPointer(contact.down)
+                return
+            }
+            inDock = railDock && !splitHandlePressed
+            if (inDock) {
+                targetDisplay = launcher.dockDisplayId
+                localX = rail.dockX(px)
+                localY = rail.dockY(py)
+            } else {
+                val onHandle = handlePin
+                if (onHandle) splitHandlePressed = contact.down
+                val tile = if (!onHandle && launcher.canRouteMapTouch() && launcher.mapDisplayId > 0 &&
+                    launcher.tileSlideFraction <= .01f) {
+                    DashboardTile.at(rail.width, rail.height, launcher.dockAtBottom,
+                        launcher.dashSplitPos - DASH_GAP_PX / 2f, launcher.tileSlideFraction)
+                } else null
+                val tilePoint = if (tile != null && tile.contains(px, py)) {
+                    // A rejected display resize leaves the old map buffer stretched into this tile.
+                    dashboardMapSize = launcher.appliedDashboardMapSize()
+                    tile.mapPoint(px, py, dashboardMapSize, if (pressed) pressedDashboardMapSize else null)
+                        ?: run { cancelPointer(contact.down); return }
+                } else null
+                routedToMap = tilePoint != null
+                targetDisplay = if (routedToMap) launcher.mapDisplayId else rail.displayId
+                // Grid is drawn edge to edge. Use its real buffer size, including supersampling.
+                localX = tilePoint?.first ?: (px.toLong() * rail.sourceWidth / rail.width).toInt().coerceIn(0, rail.sourceWidth - 1)
+                localY = tilePoint?.second ?: (py.toLong() * rail.sourceHeight / rail.height).toInt().coerceIn(0, rail.sourceHeight - 1)
+            }
+        } else if (rail != null) {
             val display = if (rail.map) launcher.mapDisplayId else launcher.activeAppDisplayId()
             if (display != rail.displayId || !launcher.isAppRailCurrent(rail) ||
                 rail.map != launcher.mapFullscreen || (rail.map && !launcher.canRouteMapTouch()) ||
@@ -335,6 +370,7 @@ object TouchRouter {
                         pressedSession = launcher.sessionGeneration()
                         pressedPresentation = launcher.presentationRevision()
                         pressedMapFullscreen = if (routedToMap) launcher.mapFullscreen else null
+                        pressedDashboardMapSize = dashboardMapSize
                         svc.pointerDown(targetDisplay, localX, localY).also {
                             pressed = it
                             discardUntilUp = !it
@@ -387,6 +423,7 @@ object TouchRouter {
         pressed = false
         pressedRailFrame = null
         pressedRailToggle = null
+        pressedDashboardMapSize = null
         splitHandlePressed = false
         discardUntilUp = discard
         tapDragSlot = -1

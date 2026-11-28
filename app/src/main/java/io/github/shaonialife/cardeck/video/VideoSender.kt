@@ -52,6 +52,7 @@ class VideoSender(
     private val keepAliveWithStats: Boolean = false,
     /** Null until the BMW has acknowledged returning the screen and any native audio activity has ended. */
     private val firstPictureGrantSince: () -> Long? = { null },
+    private val onFirstPicture: (() -> Unit)? = null,
 ) {
     private val width: Int = (width / 2) * 2
     private val height: Int = (height / 2) * 2
@@ -452,6 +453,7 @@ class VideoSender(
             transportWriteStartedAtNanos = 0L
         }
         framesSent++
+        if (framesSent == 1L) onFirstPicture?.invoke()
         framesSinceKeepAlive++
         bytesSinceKeepAlive += plain.size.toLong()
         if (keyFrame || framesSent <= 3 || framesSent % 150 == 0L) {

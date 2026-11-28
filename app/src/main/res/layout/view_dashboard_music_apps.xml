@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/dashMusicPicker" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:fillViewport="true" android:scrollbars="none" android:visibility="gone">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:gravity="center_vertical" android:paddingHorizontal="10dp" android:orientation="vertical">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="48dp" android:gravity="center_vertical">
+            <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                android:paddingStart="4dp" android:text="音乐应用" android:textColor="@color/car_text"
+                android:fontFamily="sans-serif-medium" android:textSize="18sp" />
+            <ImageButton android:id="@+id/dashCloseMusicApps" android:layout_width="48dp" android:layout_height="48dp"
+                android:padding="14dp" android:scaleType="fitCenter" android:src="@drawable/ic_close"
+                android:contentDescription="关闭音乐应用选择" />
+        </LinearLayout>
+        <LinearLayout android:id="@+id/dashMusicAppList" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:orientation="vertical" android:gravity="center">
+            <TextView android:id="@+id/dashChooseNetEase" android:layout_width="match_parent" android:layout_height="54dp"
+                android:gravity="center_vertical" android:paddingHorizontal="10dp" android:drawablePadding="8dp"
+                android:text="网易云音乐" android:fontFamily="sans-serif-medium" android:textSize="16sp"
+                android:clickable="true" android:focusable="true" />
+            <TextView android:id="@+id/dashChooseSpotify" android:layout_width="match_parent" android:layout_height="54dp"
+                android:gravity="center_vertical" android:paddingHorizontal="10dp" android:drawablePadding="8dp"
+                android:text="Spotify" android:fontFamily="sans-serif-medium" android:textSize="16sp"
+                android:clickable="true" android:focusable="true" />
+        </LinearLayout>
+    </LinearLayout>
+</ScrollView>

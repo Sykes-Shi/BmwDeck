@@ -217,34 +217,32 @@ class DualDisplayComposer(
     @Volatile internal var drawnAppPointer: io.github.shaonialife.cardeck.launcher.CarAppPoint? = null
         private set
 
-    private data class AppRail(val expanded: Boolean, val fullscreenBuffer: Boolean, val sceneGeneration: Long)
+    private data class AppRail(val expanded: Boolean, val fullscreenBuffer: Boolean, val sceneGeneration: Long, val dashboard: Boolean)
     @Volatile private var appRail: AppRail? = null
     @Volatile internal var drawnAppRail: AppRailFrame? = null
         private set
 
-    internal fun setAppRail(eligible: Boolean, expanded: Boolean, fullscreenBuffer: Boolean, sceneGeneration: Long = 0) {
-        val next = if (eligible) AppRail(expanded, fullscreenBuffer, sceneGeneration) else null
+    internal fun setAppRail(eligible: Boolean, expanded: Boolean, fullscreenBuffer: Boolean, sceneGeneration: Long = 0, dashboard: Boolean = false) {
+        val next = if (eligible) AppRail(expanded, fullscreenBuffer, sceneGeneration, dashboard) else null
         if (next != appRail) {
             appRail = next
             overlayDirty = true
         }
     }
 
-    private data class RightRail(val presentation: Long, val hi: Boolean)
-    @Volatile private var rightRail: RightRail? = null
-    @Volatile internal var drawnRightRail = false
-        private set
-
-    internal fun requestRightRail(presentation: Long, hi: Boolean, enabled: Boolean) {
-        val next = if (enabled && !dockAtBottom) RightRail(presentation, hi) else null
-        if (rightRail != next) {
-            rightRail = next
-            overlayDirty = true
-        }
-    }
-
     @Volatile private var appLeft = 0
     @Volatile private var projectedAppHeight = 0
+
+    @Volatile private var drawnGrid: GridFrameFence? = null
+    @Volatile private var firstFramePresented = false
+
+    /** The view has committed its first draw. Latch a fresh buffer from that same display next. */
+    internal fun gridWindowDrawn(hi: Boolean): Boolean {
+        if (firstFramePresented) return false
+        val input = (if (hi) appHi else appInput) ?: return false
+        drawnGrid = GridFrameFence(hi, input.frameCount)
+        return true
+    }
 
     /** 待切换的目标屏（true=超采样屏；null=无待切换）；切屏等目标出帧，避免闪黑/闪旧帧。 */
     @Volatile
@@ -445,6 +443,9 @@ class DualDisplayComposer(
         mapW: Int,
         mapH: Int,
     ) {
+        val startAt = android.os.SystemClock.elapsedRealtime()
+        drawnGrid = null
+        firstFramePresented = false
         // ---- EGL ----
         val display: EGLDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         checkEgl(display != EGL14.EGL_NO_DISPLAY, "eglGetDisplay")
@@ -763,29 +764,31 @@ class DualDisplayComposer(
             }
             val activeInput = if (activeAppHi) hi else app
             val layout = tileLayout
-            val atRight = rightRail?.let {
-                !dockAtBottom && layout == TileLayout.HIDDEN && it.hi == activeAppHi &&
-                    it.presentation == VirtualLauncher.presentationRevision() && !VirtualLauncher.dashboardMode && !VirtualLauncher.mapFullscreen
-            } == true
             val wantsMap = layout == TileLayout.FULLSCREEN && VirtualLauncher.mapFullscreen
             val content = if (wantsMap) map else activeInput
-            val rail = appRail?.takeIf { layout != TileLayout.SPLIT && (wantsMap || !VirtualLauncher.dashboardMode) }?.let { requested ->
+            val rail = appRail?.takeIf {
+                if (it.dashboard) VirtualLauncher.dashboardMode && !wantsMap
+                else layout != TileLayout.SPLIT && (wantsMap || !VirtualLauncher.dashboardMode)
+            }?.let { requested ->
                 content?.let contentFrame@{ input ->
                     val displayId = if (wantsMap) VirtualLauncher.mapDisplayId else VirtualLauncher.activeAppDisplayId()
                     if (!VirtualLauncher.appRailFrameCurrent(requested.sceneGeneration, displayId)) return@contentFrame null
-                    val side = when {
-                        dockAtBottom -> AppRailFrame.Side.BOTTOM
-                        atRight -> AppRailFrame.Side.RIGHT
-                        else -> AppRailFrame.Side.LEFT
-                    }
+                    val side = if (dockAtBottom) AppRailFrame.Side.BOTTOM else AppRailFrame.Side.LEFT
                     val geometry = input.geometry
                     AppRailFrame(side, requested.expanded, requested.fullscreenBuffer, wantsMap, outWidth, outHeight,
                         dockW, dockH, geometry.width, geometry.height, displayId, VirtualLauncher.presentationRevision(),
-                        densityDpi = appDensityDpi, sceneGeneration = requested.sceneGeneration)
+                        densityDpi = appDensityDpi, sceneGeneration = requested.sceneGeneration, dashboard = requested.dashboard)
                 }
             }
             if (rail != null && content != null) {
-                if (content.hasContent) drawAppRailContent(content, rail)
+                if (rail.dashboard) {
+                    if (content.hasContent) drawInput(content, 0f, outWidth.toFloat(), 0f, outHeight.toFloat())
+                    if (layout == TileLayout.SPLIT && map?.hasContent == true) {
+                        val tile = DashboardTile.at(outWidth, outHeight, dockAtBottom, tileEdgeOverride, tileSlideFraction)
+                        drawInputUV(map!!, tile.left, tile.right, outHeight - tile.bottom, outHeight - tile.top,
+                            cornerRadius = TILE_CORNER_RADIUS)
+                    }
+                } else if (content.hasContent) drawAppRailContent(content, rail)
                 if (rail.expanded && dock.hasContent) {
                     when (rail.side) {
                         AppRailFrame.Side.BOTTOM -> drawInput(dock, 0f, outWidth.toFloat(), 0f, dockH.toFloat())
@@ -843,8 +846,7 @@ class DualDisplayComposer(
                 }
             } else {
                 if (activeInput?.hasContent == true) {
-                    val x = if (atRight) 0f else dockW.toFloat()
-                    drawInput(activeInput, x, x + (outWidth - dockW), 0f, outHeight.toFloat())
+                    drawInput(activeInput, dockW.toFloat(), outWidth.toFloat(), 0f, outHeight.toFloat())
                 }
                 // 地图层叠在应用区之上（HIDDEN 不画）：
                 //  FULLSCREEN=整个应用区；SPLIT=左半卡片区域。
@@ -880,8 +882,7 @@ class DualDisplayComposer(
                 }
                 // dock 最后绘制（最上层）：tile 滑动经过 dock 区域时从其下方穿过
                 if (dock.hasContent) {
-                    val x = if (atRight) (outWidth - dockW).toFloat() else 0f
-                    drawInput(dock, x, x + dockW, 0f, outHeight.toFloat())
+                    drawInput(dock, 0f, dockW.toFloat(), 0f, outHeight.toFloat())
                 }
             }
             // 叠加卡片最后绘制（最上层，不受分支影响）：卡片坐标为输出画面坐标（顶部原点）
@@ -913,6 +914,12 @@ class DualDisplayComposer(
                 val top = (rail.toggleCenterY - rail.toggleHeight / 2).toFloat()
                 drawOverlay(texture, left, top, left + rail.toggleWidth, top + rail.toggleHeight)
             }
+            val mainSource = if (wantsMap) map else activeInput
+            if (!firstFramePresented && !canPresentFirstScreen(
+                    mainSource?.hasContent == true, wantsMap || (rail != null && !rail.dashboard), activeAppHi,
+                    mainSource?.frameCount ?: 0, drawnGrid,
+                )
+            ) return
             if (fullRedraw ||
                 overlayDirty ||
                 dock.hasContent ||
@@ -920,12 +927,17 @@ class DualDisplayComposer(
                 hi?.hasContent == true ||
                 map?.hasContent == true
             ) {
-                rotaryBrightnessProbe.onFrame(outWidth, outHeight, dockW, dockH, dockAtBottom, atRight) {
+                rotaryBrightnessProbe.onFrame(outWidth, outHeight, dockW, dockH, dockAtBottom, false) {
                     VirtualLauncher.logSink?.invoke(it)
                 }
                 if (EGL14.eglSwapBuffers(display, outputSurface)) {
+                    if (!firstFramePresented) {
+                        firstFramePresented = true
+                        val source = if (wantsMap) "map" else if (rail != null && !rail.dashboard) "app" else "grid"
+                        VirtualLauncher.logSink?.invoke("DISPLAY: first-content source=$source hi=$activeAppHi elapsedMs=" +
+                            (android.os.SystemClock.elapsedRealtime() - startAt))
+                    }
                     drawnAppRail = rail
-                    drawnRightRail = atRight
                     drawnControls = video
                     drawnAppPointer = point
                 }
@@ -933,11 +945,7 @@ class DualDisplayComposer(
             overlayDirty = false
         }
 
-        // 初始黑帧（只清屏，不碰空纹理）+ 交付输入 Surface + 放行 start()
-        GLES20.glViewport(0, 0, outWidth, outHeight)
-        GLES20.glClearColor(0.04f, 0.07f, 0.09f, 1f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-        EGL14.eglSwapBuffers(display, outputSurface)
+        // Publish the input surfaces immediately. The first encoder buffer belongs to a visible window.
         onSurfacesReady?.invoke(dock.surface, app.surface, hi?.surface, map?.surface)
         startLatch?.countDown()
 

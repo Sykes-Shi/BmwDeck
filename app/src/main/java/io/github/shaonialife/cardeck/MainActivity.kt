@@ -39,6 +39,7 @@ import io.github.shaonialife.cardeck.legal.DisclaimerDialog
 import io.github.shaonialife.cardeck.legal.DisclaimerPrefs
 import io.github.shaonialife.cardeck.legal.needsDisclaimerAtLaunch
 import io.github.shaonialife.cardeck.media.NotificationAccess
+import io.github.shaonialife.cardeck.net.CarWifiAutoConnect
 import io.github.shaonialife.cardeck.net.VpnCoexistencePrefs
 import io.github.shaonialife.cardeck.service.CarPlayService
 import io.github.shaonialife.cardeck.shizuku.CarInputClient
@@ -136,12 +137,76 @@ class MainActivity : AppCompatActivity() {
     /** 用户在「请求授权」引导里点了主操作：授权成功后自动继续连接流程。 */
     private var pendingShizukuThenConnect = false
 
+    private var automaticVisit: Long? = null
+    private var autoStartedAudioService = false
+
+    private fun withConfirmedCarWifi(onReady: () -> Unit) {
+        val visit = automaticVisit
+        if (visit == null) { onReady(); return }
+        val deadline = SystemClock.elapsedRealtime() + 2_000L
+        fun check() {
+            if (isDestroyed || isFinishing || automaticVisit != visit) return
+            if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) &&
+                !getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked &&
+                CarWifiAutoConnect.current(this, visit) && isTargetBluetoothReady() &&
+                ShizukuGate.state(this) == ShizukuGate.State.READY) {
+                onReady()
+            } else if (CarWifiAutoConnect.enabled(this) && SystemClock.elapsedRealtime() < deadline) {
+                mainHandler.postDelayed(::check, 120L)
+            } else {
+                automaticVisit = null
+                audioGrantStep = null
+                if (autoStartedAudioService && !SessionController.isSessionRunning() && !SessionController.sessionStarting.get()) {
+                    CarPlayService.stop(this)
+                }
+                autoStartedAudioService = false
+                snack("车机 Wi-Fi 或连接条件已变化，可点「启动连接」重试")
+            }
+        }
+        check()
+    }
+    private val acceptCarWifi: (Long) -> Boolean = { visit ->
+        if (!hasWindowFocus() || startupCheckRunning || audioGrantStep != null || inputPreparation != null ||
+            activeDisclaimer?.isShowing == true || getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked ||
+            needsDisclaimerAtLaunch(DisclaimerPrefs.acceptedVersion(this), DisclaimerPrefs.CURRENT_VERSION) ||
+            ShizukuGate.state(this) != ShizukuGate.State.READY || !isTargetBluetoothReady()
+        ) false else {
+            automaticVisit = visit
+            selectHomeTab(HomeTab.CONNECT)
+            log("AUTO-WIFI: 已确认车机热点，按当前声音设置启动连接")
+            prepareAudioAndConnect()
+            true
+        }
+    }
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun isTargetBluetoothReady(): Boolean {
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED ||
+            Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED) return false
+        val address = TargetDevicePrefs.get(this)?.address ?: return false
+        val adapter = getSystemService(android.bluetooth.BluetoothManager::class.java).adapter ?: return false
+        return runCatching { adapter.isEnabled && adapter.getRemoteDevice(address).bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
+    }
+
+    private val autoWifiIdentityPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        CarWifiAutoConnect.attach(this, acceptCarWifi)
+        updateCarWifiHint()
+    }
+
+    private fun updateCarWifiHint() {
+        val view = findViewById<TextView>(R.id.carWifiAutoHint)
+        val hint = CarWifiAutoConnect.description(this)
+        if (view.text != hint) view.text = hint
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val heroTick: Runnable =
         object : Runnable {
             override fun run() {
                 if (isFinishing || isDestroyed) return
                 tickHero()
+                CarWifiAutoConnect.retryInForeground(this@MainActivity)
+                if (homeTab == HomeTab.PREFERENCES) updateCarWifiHint()
+                if (homeTab == HomeTab.DIAGNOSTICS) updateVehicleLocation()
                 mainHandler.postDelayed(this, 1_000L)
             }
         }
@@ -213,25 +278,29 @@ class MainActivity : AppCompatActivity() {
             val data = result.data
             if (result.resultCode != RESULT_OK || data == null) {
                 audioGrantStep = null
+                if (waiting == AudioGrantStep.CONNECT_CONSENT) automaticVisit = null
                 log("MODE: 用户取消本次共享授权")
                 snack(if (waiting == AudioGrantStep.CONNECT_CONSENT) "已取消本次连接" else "已取消共享授权")
                 return@registerForActivityResult
             }
-            // The service must enter its mediaProjection foreground type before consuming this one-shot result.
-            CarPlayService.pendingProjectionResult = result.resultCode to data
-            audioGrantStep = if (waiting == AudioGrantStep.CONNECT_CONSENT) AudioGrantStep.CONNECT_SERVICE else AudioGrantStep.MANUAL_SERVICE
-            grantDeadline = SystemClock.elapsedRealtime() + 5_000L
-            try {
-                CarPlayService.start(this)
-            } catch (error: RuntimeException) {
-                CarPlayService.pendingProjectionResult = null
-                audioGrantStep = null
-                log("MODE: 无法启动声音授权服务 - ${error.javaClass.simpleName}")
-                snack("声音授权服务未能启动，请重试")
-                return@registerForActivityResult
+            withConfirmedCarWifi {
+                // The service must enter its mediaProjection foreground type before consuming this one-shot result.
+                CarPlayService.pendingProjectionResult = result.resultCode to data
+                audioGrantStep = if (waiting == AudioGrantStep.CONNECT_CONSENT) AudioGrantStep.CONNECT_SERVICE else AudioGrantStep.MANUAL_SERVICE
+                grantDeadline = SystemClock.elapsedRealtime() + 5_000L
+                try {
+                    CarPlayService.start(this)
+                    autoStartedAudioService = waiting == AudioGrantStep.CONNECT_CONSENT && automaticVisit != null
+                } catch (error: RuntimeException) {
+                    CarPlayService.pendingProjectionResult = null
+                    audioGrantStep = null
+                    log("MODE: 无法启动声音授权服务 - ${error.javaClass.simpleName}")
+                    snack("声音授权服务未能启动，请重试")
+                    return@withConfirmedCarWifi
+                }
+                log("MODE: 系统已确认本次共享授权")
+                mainHandler.post(awaitProjection)
             }
-            log("MODE: 系统已确认本次共享授权")
-            mainHandler.post(awaitProjection)
         }
 
     private val awaitProjection = object : Runnable {
@@ -274,7 +343,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun prepareAudioAndConnect() {
-        ensureShizukuReady { ensureBluetoothReady { showAudioChoiceDialog() } }
+        ensureShizukuReady { withConfirmedCarWifi { ensureBluetoothReady { showAudioChoiceDialog() } } }
     }
 
     private fun showAudioChoiceDialog() {
@@ -293,6 +362,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun editConnectionSound() {
         if (audioGrantStep != null) return
+        automaticVisit = null
         val authorize = if (CarPlayService.mediaProjection == null) {
             { full: Boolean -> requestSoundGrant(forConnection = false, wholeScreen = full) }
         } else null
@@ -317,6 +387,7 @@ class MainActivity : AppCompatActivity() {
                         // connectCancelled 一起让 autoJoin 流程立即中止）
                         wifiJoinDialog?.cancel()
                         wifiJoinDialog = null
+                        CarWifiAutoConnect.manualAction(this)
                         SessionController.cancelConnecting(this)
                     },
                 ),
@@ -448,6 +519,7 @@ class MainActivity : AppCompatActivity() {
                 listOf(
                     DarkMessageDialog.Action("取消") {},
                     DarkMessageDialog.Action("断开", DarkMessageDialog.Emphasis.DANGER) {
+                        CarWifiAutoConnect.manualAction(this)
                         SessionController.disconnect(this)
                     },
                 ),
@@ -593,8 +665,6 @@ class MainActivity : AppCompatActivity() {
     private fun beginWithAudio(settings: ConnectionAudioSettings) {
         val enabled = settings.sound == ConnectionSound.PLAY
         SessionController.audioEnabledForSession = enabled
-        // 采音选择不改变 AAC/PCM 协商和车机音频档位。
-        SessionController.audioPreferCompat = false
         if (!enabled) {
             log("MODE: 本次连接仅推视频（未开启车机侧声音）")
             startConnectionNow()
@@ -622,25 +692,32 @@ class MainActivity : AppCompatActivity() {
                 return@runOnUiThread
             }
             ensureTouchServiceReady {
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
+                if (automaticVisit == null && ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
                     PackageManager.PERMISSION_GRANTED
                 ) {
                     permissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
                 }
-                // 通知权限（API 33+）：前台服务通知可见；拒绝也不影响保活
-                if (Build.VERSION.SDK_INT >= 33 &&
+                // 自动连接不会因一项可选的通知授权而打断用户或声音授权流程。
+                if (automaticVisit == null && Build.VERSION.SDK_INT >= 33 &&
                     ContextCompat.checkSelfPermission(this, "android.permission.POST_NOTIFICATIONS") !=
                     PackageManager.PERMISSION_GRANTED
                 ) {
                     permissionLauncher.launch("android.permission.POST_NOTIFICATIONS")
                 }
-                SessionController.startConnection(this)
+                withConfirmedCarWifi {
+                    val automatic = automaticVisit != null
+                    automaticVisit = null
+                    autoStartedAudioService = false
+                    SessionController.startConnection(this, automatic)
+                }
             }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        automaticVisit = savedInstanceState?.takeIf { it.containsKey("targetWifiVisit") }?.getLong("targetWifiVisit")
+        autoStartedAudioService = savedInstanceState?.getBoolean("autoStartedAudioService") == true
         audioGrantStep = savedInstanceState?.getString("soundGrantStep")?.let { stored ->
             AudioGrantStep.entries.firstOrNull { it.name == stored }
         }
@@ -809,6 +886,33 @@ class MainActivity : AppCompatActivity() {
         renderConsole(SessionController.logText())
 
         setUpUiControls()
+        findViewById<View>(R.id.btnCompatibilityProfiles).apply {
+            visibility = View.VISIBLE
+            setOnClickListener {
+                io.github.shaonialife.cardeck.ui.CompatAudioDialog(this@MainActivity, ::showTargetPicker).open()
+            }
+        }
+        findViewById<androidx.appcompat.widget.SwitchCompat>(R.id.carWifiAutoSwitch).apply {
+            isChecked = CarWifiAutoConnect.enabled(this@MainActivity)
+            setOnCheckedChangeListener { _, enabled ->
+                CarWifiAutoConnect.setEnabled(this@MainActivity, enabled)
+                updateCarWifiHint()
+                if (enabled) {
+                    val needed = mutableListOf<String>()
+                    if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                        needed += listOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
+                    }
+                    if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
+                        needed += Manifest.permission.BLUETOOTH_CONNECT
+                    if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED)
+                        needed += Manifest.permission.NEARBY_WIFI_DEVICES
+                    if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                        needed += Manifest.permission.POST_NOTIFICATIONS
+                    if (needed.isNotEmpty()) autoWifiIdentityPermission.launch(needed.toTypedArray())
+                }
+            }
+        }
+        updateCarWifiHint()
         onBackPressedDispatcher.addCallback(this, returnToConnection)
         HomeTab.entries.forEach { tab ->
             findViewById<View>(tab.buttonId).setOnClickListener { selectHomeTab(tab) }
@@ -923,7 +1027,11 @@ class MainActivity : AppCompatActivity() {
             when (heroState) {
                 HeroState.CONNECTED -> promptDisconnect()
                 // 前置检查：Shizuku（硬性依赖）→ 蓝牙权限/开关 → 音频选择
-                HeroState.IDLE -> prepareAudioAndConnect()
+                HeroState.IDLE -> {
+                    automaticVisit = null
+                    CarWifiAutoConnect.manualAction(this)
+                    prepareAudioAndConnect()
+                }
                 // 连接中可取消：卡在错误网络/等待回连时用户主动脱身（弹窗防误触）
                 HeroState.CONNECTING -> promptCancelConnecting()
                 null -> {}
@@ -1105,7 +1213,9 @@ class MainActivity : AppCompatActivity() {
         }
         // 连接中：副标题跟随阶段提示（英雄卡内即可见，不必划到底部看日志）
         if (s == HeroState.CONNECTING) {
-            heroSubline.text = SessionController.phaseHint ?: DEFAULT_CONNECTING_HINT
+            val progress = SessionController.visibleConnectionProgress()
+            heroStateText.text = progress?.stage?.title ?: "正在连接"
+            heroSubline.text = progress?.summary(SystemClock.elapsedRealtime()) ?: DEFAULT_CONNECTING_HINT
         }
         // 启动残留屏检查进行中：状态与副标题临时切换为检查提示
         if (s == HeroState.IDLE && startupCheckRunning) {
@@ -1163,7 +1273,6 @@ class MainActivity : AppCompatActivity() {
                 audioTag.visibility = View.GONE
             }
             HeroState.CONNECTING -> {
-                heroSubline.text = SessionController.phaseHint ?: DEFAULT_CONNECTING_HINT
                 styleCta(R.drawable.phone_cta, R.color.phone_on_cta, R.drawable.ic_close, "取消连接")
                 audioTag.visibility = View.GONE
             }
@@ -1203,7 +1312,7 @@ class MainActivity : AppCompatActivity() {
                 .toString()
                 .trim()
                 .ifEmpty { "车机热点" }
-        heroSubline.text = String.format(Locale.US, "已连接 · %s · %02d:%02d · 视频推流中", ssid, mm, ss)
+        heroSubline.text = String.format(Locale.US, "手机已送出画面 · %s · %02d:%02d", ssid, mm, ss)
     }
 
     private fun updateAudioTag() {
@@ -1899,8 +2008,9 @@ class MainActivity : AppCompatActivity() {
                 val diagnostics =
                     runCatching { io.github.shaonialife.cardeck.media.AudioDiagnostics.collect(applicationContext) }
                         .getOrElse { "AUDIO-DIAG: unavailable=${it.javaClass.simpleName}" }
+                val location = vehicleLocationSummary().replace('\n', ' ')
                 val result =
-                    runCatching { LogExporter.export(applicationContext, SessionController.logText(), scope, diagnostics) }
+                    runCatching { LogExporter.export(applicationContext, SessionController.logText(), scope, "$diagnostics\nCAR-GPS: $location") }
                         .getOrNull()
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
@@ -2385,6 +2495,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        CarWifiAutoConnect.attach(this, acceptCarWifi)
+        updateCarWifiHint()
         mainHandler.post(heroTick)
         // 旋转/重建后尚未接受：用原截止时刻续弹（不重新等 10 秒）
         if (needsDisclaimerAtLaunch(
@@ -2402,6 +2514,8 @@ class MainActivity : AppCompatActivity() {
         localLyricsImport.save(outState)
         outState.putString("homeTab", homeTab.name)
         outState.putBoolean("checklistExpanded", findViewById<View>(R.id.readyBody).visibility == View.VISIBLE)
+        automaticVisit?.let { outState.putLong("targetWifiVisit", it) }
+        outState.putBoolean("autoStartedAudioService", autoStartedAudioService)
         outState.putString("soundGrantStep", audioGrantStep?.name)
         outState.putLong("soundGrantDeadline", grantDeadline)
         outState.putLong(KEY_DISCLAIMER_DEADLINE, disclaimerDeadlineAt)
@@ -2426,6 +2540,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun vehicleLocationSummary(): String = SessionController.currentClient?.vehicleLocationSummary()
+        ?: io.github.shaonialife.cardeck.iap2.VehicleLocationObservation.DISCONNECTED
+
+    private fun updateVehicleLocation() {
+        val status = findViewById<TextView>(R.id.vehicleLocationStatus)
+        val summary = vehicleLocationSummary()
+        if (status.text != summary) status.text = summary
+    }
+
     private fun selectHomeTab(tab: HomeTab) {
         if (tab != homeTab) {
             currentFocus?.let { focused ->
@@ -2437,6 +2560,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         homeTab = tab
+        if (tab == HomeTab.DIAGNOSTICS) updateVehicleLocation()
         HomeTab.entries.forEach { item ->
             val selected = item == tab
             findViewById<View>(item.buttonId).isSelected = selected
@@ -2480,6 +2604,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        CarWifiAutoConnect.detach(acceptCarWifi)
         super.onPause()
         mainHandler.removeCallbacks(heroTick)
     }

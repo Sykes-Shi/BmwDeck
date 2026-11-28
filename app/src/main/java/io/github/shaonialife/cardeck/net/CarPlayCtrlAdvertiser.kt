@@ -288,7 +288,10 @@ class CarPlayCtrlAdvertiser(
                 }?.substringAfter(':')?.trim()
                 synchronized(this) {
                     if (listener === serverSocket && connection === invitations) {
-                        val count = connection.acknowledge(SystemClock.elapsedRealtime(), client.localAddress?.hostAddress, receiverId)
+                        val count = connection.acknowledge(
+                            SystemClock.elapsedRealtime(), client.localAddress?.hostAddress, receiverId,
+                            client.inetAddress as? java.net.Inet4Address,
+                        )
                         log("$TAG: ✓ 已应答车机 ctrl 邀请（第 $count 次，receiver=${receiverId ?: "?"}）")
                     }
                 }

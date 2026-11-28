@@ -26,3 +26,13 @@ app/src/test/resources/carplay/fixtures/*.jsonl
 *.p12
 *.pfx
 *.dpapi
+
+# Public snapshots contain source and build scripts. Keep local distribution files out.
+*.apk
+*.aab
+*.apks
+*.zip
+*.7z
+*.tar
+*.tar.gz
+*.tgz
