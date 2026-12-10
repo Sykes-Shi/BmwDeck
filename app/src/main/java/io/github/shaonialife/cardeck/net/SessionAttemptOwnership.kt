@@ -5,6 +5,7 @@ internal class SessionAttemptOwnership<N : Any> {
     class Attempt<N : Any> internal constructor() {
         internal var network: N? = null
         internal var cancelled = false
+        internal var videoPublished = false
     }
 
     private var current: Attempt<N>? = null
@@ -20,6 +21,19 @@ internal class SessionAttemptOwnership<N : Any> {
 
     @Synchronized
     fun active(attempt: Attempt<N>): Boolean = current === attempt && !attempt.cancelled
+
+    @Synchronized
+    fun publishVideo(attempt: Attempt<N>) {
+        if (active(attempt)) attempt.videoPublished = true
+    }
+
+    /** Cancellation may precede resource cleanup. A failed attempt must never claim an old sender. */
+    @Synchronized
+    fun takeProjectedDisconnect(attempt: Attempt<N>?, framesSent: Long): Boolean {
+        if (attempt == null || current !== attempt || !attempt.videoPublished) return false
+        attempt.videoPublished = false
+        return framesSent > 0
+    }
 
     @Synchronized
     fun bind(attempt: Attempt<N>, network: N, expectedNetwork: N? = null): Boolean {

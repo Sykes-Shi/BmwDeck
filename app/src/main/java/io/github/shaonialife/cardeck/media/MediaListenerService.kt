@@ -1,6 +1,9 @@
 package io.github.shaonialife.cardeck.media
 
 import android.content.ComponentName
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.media.MediaMetadata
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
@@ -100,14 +103,9 @@ class MediaListenerService : NotificationListenerService() {
             }
         }
 
-    private class ArtEntry(val key: Any, val sampledAt: Long) {
-        @Volatile var bitmap: android.graphics.Bitmap? = null
-        @Volatile var color: Int = ArtworkTone.DEFAULT
-        @Volatile var daylightColor: Int? = null
-    }
-
-    /** 同时保存各播放器封面，暂停的网易云页面不会借用其他应用封面。仅保留活跃包。 */
-    private val artCache = mutableMapOf<String, ArtEntry>()
+    private data class Artwork(val bitmap: Bitmap, val color: Int, val daylightColor: Int?)
+    private val artCache = mutableMapOf<String, SessionArtwork<Artwork>>()
+    private val metadataRevisions = mutableMapOf<android.media.session.MediaSession.Token, Long>()
     private val lyricsTrackers = mutableMapOf<String, PlayerLyricsTracker>()
     private val lyricsLogKeys = mutableMapOf<String, Pair<Any?, String>>()
     private var onlineOwner: Pair<android.media.session.MediaSession.Token, LyricTrack>? = null
@@ -130,6 +128,7 @@ class MediaListenerService : NotificationListenerService() {
         watched.keys.filter { it !in active }.forEach { token ->
             watched.remove(token)?.let { (controller, callback) -> runCatching { controller.unregisterCallback(callback) } }
         }
+        metadataRevisions.keys.retainAll(active)
         controllers.forEach { controller ->
             if (controller.sessionToken !in watched) {
                 val callback =
@@ -139,6 +138,9 @@ class MediaListenerService : NotificationListenerService() {
                         }
 
                         override fun onMetadataChanged(metadata: MediaMetadata?) {
+                            val token = controller.sessionToken
+                            if (token !in watched) return
+                            metadataRevisions[token] = (metadataRevisions[token] ?: 0L) + 1
                             refresh()
                         }
                     }
@@ -154,6 +156,7 @@ class MediaListenerService : NotificationListenerService() {
         watched.values.forEach { (controller, callback) -> runCatching { controller.unregisterCallback(callback) } }
         watched.clear()
         artCache.clear()
+        metadataRevisions.clear()
         lyricsTrackers.clear()
         lyricsLogKeys.clear()
     }
@@ -175,7 +178,9 @@ class MediaListenerService : NotificationListenerService() {
             MediaTargetPolicy.pickIndex(candidates, pkg)?.let { controllers[it] }
         }
         val primary = MediaTargetPolicy.pickIndex(candidates)?.let { controllers[it] }
-        if (primary == null) setOnlineOwner(null)
+        val preferred = io.github.shaonialife.cardeck.launcher.MusicSources.preferred(this)
+        val lyricsOwner = MediaTargetPolicy.forSource(preferred, primary) { pkg -> selected.firstOrNull { it.packageName == pkg } }
+        if (lyricsOwner == null) setOnlineOwner(null)
         artCache.keys.retainAll(selected.map { it.packageName }.toSet())
         lyricsTrackers.keys.retainAll(selected.map { it.packageName }.toSet())
         lyricsLogKeys.keys.retainAll(selected.map { it.packageName }.toSet())
@@ -187,6 +192,7 @@ class MediaListenerService : NotificationListenerService() {
                 val video = controller.packageName in CarVideoSources.labels
                 val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
                     ?: if (video) meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE) else null
+                val artwork = artFor(controller, meta, title)
                 MediaSessionsState.NowPlaying(
                     title = title,
                     artist =
@@ -194,7 +200,7 @@ class MediaListenerService : NotificationListenerService() {
                             ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
                             ?: if (video) meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE) else null,
                     playing = playing,
-                    art = artFor(controller, meta, title),
+                    art = artwork?.bitmap,
                     pkg = controller.packageName,
                     positionMs = state?.position ?: PlaybackState.PLAYBACK_POSITION_UNKNOWN,
                     playbackSpeed = if (playing) (state?.playbackSpeed ?: 1f) else 0f,
@@ -203,11 +209,11 @@ class MediaListenerService : NotificationListenerService() {
                     reportedPlaying = state?.takeUnless { it.state == PlaybackState.STATE_NONE }?.let { playing },
                     sessionToken = controller.sessionToken,
                     actions = state?.actions ?: 0L,
-                    lyrics = lyricsFor(controller, meta, title, controller.sessionToken == primary?.sessionToken, playing),
+                    lyrics = lyricsFor(controller, meta, title, controller.sessionToken == lyricsOwner?.sessionToken, playing),
                     mediaId = meta?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID),
                     album = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM),
-                    backdropColor = artCache[controller.packageName]?.color ?: ArtworkTone.DEFAULT,
-                    daylightColor = artCache[controller.packageName]?.daylightColor,
+                    backdropColor = artwork?.color ?: ArtworkTone.DEFAULT,
+                    daylightColor = artwork?.daylightColor,
                 )
             }
         MediaSessionsState.publishAll(snapshots, primary?.packageName, playbackEvent)
@@ -266,78 +272,66 @@ class MediaListenerService : NotificationListenerService() {
         return lyrics
     }
 
-    /**
-     * 封面提取（带缓存）：仅「会话+歌名+封面 uri」变化时重新提取——位图键直接从
-     * metadata 取；uri 型封面（content:// 等）经后台线程解码，完成前先给无封面态。
-     */
     private fun artFor(
         controller: android.media.session.MediaController,
         meta: MediaMetadata?,
         title: String?,
-    ): android.graphics.Bitmap? {
-        val artUri =
-            meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
-                ?: meta?.getString(MediaMetadata.METADATA_KEY_ART_URI)
-        val key = PlayerTrackIdentity(
-            controller.sessionToken,
-            meta?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID),
-            title,
-            meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
-                ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
-        ) to artUri
+    ): Artwork? {
+        val pkg = controller.packageName
+        val token = controller.sessionToken
+        val track = PlayerTrackIdentity(
+            token, meta?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID), title,
+            meta?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
+        )
+        val artUri = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
+            ?: meta?.getString(MediaMetadata.METADATA_KEY_ART_URI)
+            ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)
+        val uri = artUri?.let(Uri::parse)?.takeIf { it.scheme == "content" || it.scheme == "android.resource" }
+        val owner = ArtworkOwner(track, meta?.getString(MediaMetadata.METADATA_KEY_ALBUM), artUri)
+        val cache = artCache.getOrPut(pkg) { SessionArtwork() }
         val now = android.os.SystemClock.elapsedRealtime()
-        val previous = artCache[controller.packageName]
-        if (key == previous?.key) {
-            if (previous.bitmap != null) return previous.bitmap
-            // 键没变但封面为空：2 秒内不重试（getBitmap 有成本），超后重提取——
-            // app 在切歌后补封面（bitmap 键从无到有）靠这条路兜住
-            if (now - previous.sampledAt < 2_000) return null
+        val request = cache.sample(owner, metadataRevisions[token] ?: 0L, now) ?: return cache.visible
+        val direct = meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART) ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+        if (direct == null && uri == null) {
+            cache.complete(request, null, false, now)
+            return cache.visible
         }
-        val entry = ArtEntry(key, now)
-        artCache[controller.packageName] = entry
-        val direct =
-            meta
-                ?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
-        if (direct != null) {
-            artExecutor.execute { setArtwork(entry, scaleArt(direct)) }
-            return null
-        }
-        if (artUri != null && android.net.Uri.parse(artUri).scheme in setOf("content", "android.resource")) {
-            // 解码在专用线程；就绪后不主动 refresh——periodicRefresh 下一轮（≤1s）拉取
-            artExecutor.execute {
-                val bmp =
-                    runCatching {
-                        // 封面只用播放器已提供的位图/本地内容，不为车载页面额外联网。
-                        val input = contentResolver.openInputStream(android.net.Uri.parse(artUri))
-                        input?.use { android.graphics.BitmapFactory.decodeStream(it) }
-                    }.getOrNull()
-                if (bmp != null) {
-                    setArtwork(entry, scaleArt(bmp))
+        artExecutor.execute {
+            if (!cache.current(request)) return@execute
+            val previous = request.previous
+            var same = false
+            val artwork = runCatching {
+                fun decode(candidate: Bitmap): Artwork {
+                    val scaled = scaleArt(candidate)
+                    val readable = if (scaled.config == Bitmap.Config.ARGB_8888) scaled else scaled.copy(Bitmap.Config.ARGB_8888, false)
+                    same = previous?.image?.bitmap?.sameAs(readable) == true
+                    return if (same && previous != null) previous.image else artworkColors(readable)
+                }
+                val embedded = direct?.let(::decode)
+                // An old embedded cover can coexist with a correct local URI during a song transition.
+                if (uri != null && (embedded == null || (same && previous != null && !owner.canShareCoverWith(previous.owner)))) {
+                    contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }?.let(::decode)
+                } else embedded
+            }.getOrNull()
+            mainHandler.post {
+                if (connected && artCache[pkg] === cache &&
+                    cache.complete(request, artwork, same, android.os.SystemClock.elapsedRealtime())) {
+                    refresh()
                 }
             }
         }
-        return null
+        return cache.visible
     }
 
-    /** 硬件位图不能直接取像素；只在后台取少量颜色样本，不保留第二张完整封面。 */
-    private fun setArtwork(entry: ArtEntry, bitmap: android.graphics.Bitmap) {
-        entry.color = runCatching {
-            val readable = if (bitmap.config == android.graphics.Bitmap.Config.HARDWARE) bitmap.copy(android.graphics.Bitmap.Config.ARGB_8888, false) else bitmap
-            try {
-                val pixels = IntArray(64)
-                for (index in pixels.indices) {
-                    val x = ((index % 8 + 0.5f) * readable.width / 8).toInt().coerceIn(0, readable.width - 1)
-                    val y = ((index / 8 + 0.5f) * readable.height / 8).toInt().coerceIn(0, readable.height - 1)
-                    pixels[index] = readable.getPixel(x, y)
-                }
-                entry.daylightColor = ArtworkTone.daylightColor(pixels)
-                ArtworkTone.fromPixels(pixels)
-            } finally {
-                if (readable !== bitmap) readable.recycle()
-            }
-        }.getOrDefault(ArtworkTone.DEFAULT)
-        entry.bitmap = bitmap
+    private fun artworkColors(bitmap: Bitmap): Artwork {
+        val pixels = IntArray(64)
+        for (index in pixels.indices) {
+            val x = ((index % 8 + 0.5f) * bitmap.width / 8).toInt().coerceIn(0, bitmap.width - 1)
+            val y = ((index / 8 + 0.5f) * bitmap.height / 8).toInt().coerceIn(0, bitmap.height - 1)
+            pixels[index] = bitmap.getPixel(x, y)
+        }
+        return Artwork(bitmap, ArtworkTone.fromPixels(pixels), ArtworkTone.daylightColor(pixels))
     }
 
     /** 封面缩到 ≤512px（卡片显示 ~120dp，控制内存）。 */
@@ -451,6 +445,7 @@ object MediaSessionsState {
         old?.title == value?.title && old?.artist == value?.artist && old?.playing == value?.playing &&
             old?.reportedPlaying == value?.reportedPlaying && old?.art === value?.art && old?.pkg == value?.pkg && old?.actions == value?.actions &&
             old?.sessionToken == value?.sessionToken && old?.durationMs == value?.durationMs &&
+            old?.mediaId == value?.mediaId && old?.album == value?.album &&
             old?.lyrics == value?.lyrics && old?.backdropColor == value?.backdropColor &&
             old?.daylightColor == value?.daylightColor
 

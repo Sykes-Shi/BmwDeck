@@ -36,6 +36,7 @@ class CarMediaActivity : CarControllerActivity() {
     private var launchRequest = -1L
     private var started = false
     private var pageReady = false
+    private var sourceDialog: android.app.AlertDialog? = null
     private var commandPending = false
     private var opening = false
     private var displayed: MediaSessionsState.NowPlaying? = null
@@ -54,6 +55,13 @@ class CarMediaActivity : CarControllerActivity() {
         setContentView(R.layout.activity_car_media)
         pageReady = true
         backdrop = MediaBackdrop(findViewById(R.id.carMediaBackdrop))
+        findViewById<View>(R.id.carMediaSource).setOnClickListener {
+            if (!validSession() || sourceDialog?.isShowing == true) return@setOnClickListener
+            sourceDialog = MusicSources.choose(this, current = { started && validSession() }) { pkg ->
+                setTarget(pkg ?: automaticTarget() ?: targetPackage)
+                render()
+            }
+        }
         findViewById<View>(R.id.carMediaBack).setOnClickListener { returnHome() }
         findViewById<View>(R.id.carMediaOpenOriginal).setOnClickListener { openOriginal() }
         findViewById<View>(R.id.carMediaPrevious).setOnClickListener { send(TargetedMediaControls.Command.PREVIOUS) }
@@ -95,20 +103,31 @@ class CarMediaActivity : CarControllerActivity() {
             )) return
         setIntent(intent)
         readIntent(intent)
-        if (validLaunch() && started) render()
+        if (validLaunch() && started) {
+            render()
+            reportNextDraw()
+        }
     }
 
     private fun readIntent(value: Intent) {
         launchSession = value.getLongExtra(EXTRA_LAUNCH_SESSION, -1L)
         launchRequest = value.getLongExtra(EXTRA_LAUNCH_REQUEST, -1L)
-        setTarget(value.getStringExtra(EXTRA_TARGET_PACKAGE)?.takeIf { it.matches(Regex("[A-Za-z0-9_.]+")) } ?: NETEASE_PACKAGE)
+        setTarget(MusicSources.validate(this) ?: value.getStringExtra(EXTRA_TARGET_PACKAGE)?.takeIf { it.matches(Regex("[A-Za-z0-9_.]+")) } ?: NETEASE_PACKAGE)
+    }
+
+    private fun automaticTarget(): String? = MediaSessionsState.nowPlaying?.takeIf { it.playing }?.pkg?.takeUnless {
+        it in io.github.shaonialife.cardeck.media.CarVideoSources.labels
+    }
+
+    internal fun dismissMusicSources(): Boolean {
+        val dialog = sourceDialog?.takeIf { it.isShowing } ?: return false
+        dialog.dismiss()
+        return true
     }
 
     private fun setTarget(pkg: String) {
         targetPackage = pkg
-        targetLabel = if (pkg == NETEASE_PACKAGE) "网易云音乐" else runCatching {
-            packageManager.getApplicationLabel(packageManager.getApplicationInfo(targetPackage, 0)).toString()
-        }.getOrDefault("音乐应用")
+        targetLabel = MusicSources.label(this, pkg)
         displayed = null
         feedback = null
     }
@@ -143,11 +162,34 @@ class CarMediaActivity : CarControllerActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (pageReady && validSession()) LauncherActivityTracker.onResumed(this, display?.displayId ?: -1)
+        if (pageReady && validSession()) {
+            LauncherActivityTracker.onResumed(this, display?.displayId ?: -1)
+            reportNextDraw()
+        }
+    }
+
+    private fun reportNextDraw() {
+        val root = window.decorView
+        val session = launchSession
+        val request = launchRequest
+        if (!VirtualLauncher.mediaWindowOpened(this, session, request)) return
+        root.post {
+            if (!started || isFinishing || isDestroyed || launchRequest != request || !root.isAttachedToWindow) return@post
+            val notify = Runnable {
+                if (started && !isFinishing && !isDestroyed && launchRequest == request) {
+                    if (VirtualLauncher.mediaWindowDrawn(this, request)) root.postInvalidateOnAnimation()
+                }
+            }
+            if (root.isHardwareAccelerated) root.viewTreeObserver.registerFrameCommitCallback(notify)
+            else androidx.core.view.OneShotPreDrawListener.add(root) { root.post(notify) }
+            root.postInvalidateOnAnimation()
+        }
     }
 
     override fun onStop() {
         started = false
+        dismissMusicSources()
+        sourceDialog = null
         handler.removeCallbacksAndMessages(null)
         MediaSessionsState.removeListener(stateListener)
         backdrop?.clear()
@@ -169,9 +211,15 @@ class CarMediaActivity : CarControllerActivity() {
 
     private fun render() {
         if (!validSession()) return
+        val effective = MusicSources.preferred(this) ?: automaticTarget()
+        if (effective != null && effective != targetPackage) setTarget(effective)
         val now = MediaSessionsState.forPackage(targetPackage)
         displayed = now
-        findViewById<TextView>(R.id.carMediaSource).text = targetLabel
+        findViewById<TextView>(R.id.carMediaSource).apply {
+            text = "$targetLabel  ▾"
+            contentDescription = "选择音乐来源，当前$targetLabel"
+            isEnabled = !opening && !commandPending
+        }
         findViewById<TextView>(R.id.carMediaOpenOriginal).apply {
             text = "打开音乐应用"
             contentDescription = "打开${targetLabel}"
@@ -264,7 +312,7 @@ class CarMediaActivity : CarControllerActivity() {
 
     private fun openOriginal() {
         if (opening || !validSession()) return
-        val component = packageManager.getLaunchIntentForPackage(targetPackage)?.component
+        val component = MusicSources.launcher(this, targetPackage)
         if (component == null) { showFeedback("没有找到${targetLabel}的打开入口"); return }
         val ownerDisplay = display?.displayId ?: -1
         val ownerSession = launchSession

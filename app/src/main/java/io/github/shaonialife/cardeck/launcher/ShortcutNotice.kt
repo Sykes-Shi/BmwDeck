@@ -8,13 +8,17 @@ import io.github.shaonialife.cardeck.render.OverlayCard
 import kotlin.math.ceil
 
 internal object ShortcutNotice {
-    fun create(message: String, screenWidth: Int, screenHeight: Int): OverlayCard? {
+    fun create(message: String, screenWidth: Int, screenHeight: Int, pointerHint: Boolean = false): OverlayCard? {
         if (screenWidth < 150 || screenHeight < 80) return null
-        val size = (screenHeight * 0.045f).coerceIn(18f, 56f)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = size
+            textSize = if (pointerHint) (screenHeight * 0.03f).coerceIn(13f, 34f) else (screenHeight * 0.045f).coerceIn(18f, 56f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
+        if (pointerHint) {
+            val naturalWidth = paint.measureText(message) + paint.textSize * 1.6f
+            paint.textSize *= (screenWidth * 0.92f / naturalWidth).coerceAtMost(1f)
+        }
+        val size = paint.textSize
         val width = ceil(paint.measureText(message) + size * 1.6f).toInt().coerceAtMost(screenWidth)
         val height = ceil(size * 1.95f).toInt()
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)

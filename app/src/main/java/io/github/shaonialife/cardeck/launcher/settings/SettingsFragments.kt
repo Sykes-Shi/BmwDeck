@@ -39,6 +39,18 @@ class DesktopPanelFragment : SettingsPanelFragment() {
     ): View = inflater.inflate(R.layout.fragment_panel_desktop, container, false)
 
     override fun onViewCreated(view: View) {
+        val source = view.findViewById<TextView>(R.id.settingsMusicSource)
+        fun updateSource() {
+            val ctx = requireContext()
+            val current = io.github.shaonialife.cardeck.launcher.MusicSources.validate(ctx)
+            source.text = "音乐来源　" + io.github.shaonialife.cardeck.launcher.MusicSources.label(ctx, current) + "  ▾"
+        }
+        updateSource()
+        source.setOnClickListener {
+            io.github.shaonialife.cardeck.launcher.MusicSources.choose(requireActivity(), current = { isAdded && view.isShown }) {
+                updateSource()
+            }
+        }
         countText = view.findViewById(R.id.settingsCount)
         adapter = DesktopAdapter()
         setupAppList(view, R.id.appList, R.id.appListIndex, adapter) {
@@ -559,13 +571,70 @@ class DefaultMapPanelFragment : SettingsPanelFragment() {
         setupMapScale(view)
     }
 
+    private var choiceRevision = 0
+    private val packagesChanged = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
+            view?.let(::refreshChoices)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        val status = requireView().findViewById<TextView>(R.id.carMapStatus)
-        status.setText(
-            if (DefaultMapPrefs.resolve(requireContext()) != null) R.string.car_map_ready
-            else R.string.car_map_install,
-        )
+        val filter = android.content.IntentFilter().apply {
+            addAction(android.content.Intent.ACTION_PACKAGE_ADDED)
+            addAction(android.content.Intent.ACTION_PACKAGE_REMOVED)
+            addAction(android.content.Intent.ACTION_PACKAGE_CHANGED)
+            addDataScheme("package")
+        }
+        requireContext().registerReceiver(packagesChanged, filter)
+        refreshChoices(requireView())
+    }
+
+    override fun onPause() {
+        requireContext().unregisterReceiver(packagesChanged)
+        choiceRevision++
+        super.onPause()
+    }
+
+    private fun refreshChoices(panel: View) {
+        val revision = ++choiceRevision
+        val ctx = requireContext().applicationContext
+        val group = panel.findViewById<android.widget.RadioGroup>(R.id.carMapChoices)
+        val status = panel.findViewById<TextView>(R.id.carMapStatus)
+        fun render(choice: DefaultMapPrefs.Choice) {
+            status.setText(if (choice.installed) R.string.car_map_ready else R.string.car_map_install)
+            val visibility = if (choice.packageName == io.github.shaonialife.cardeck.launcher.BaiduCruise.PACKAGE) View.VISIBLE else View.GONE
+            listOf(R.id.baiduWideTitle, R.id.baiduWideCruise, R.id.baiduWideHint).forEach {
+                panel.findViewById<View>(it).visibility = visibility
+            }
+        }
+        Bg.run("map-choices") {
+            val choices = DefaultMapPrefs.choices(ctx)
+            panel.post {
+                if (view !== panel || revision != choiceRevision) return@post
+                val selected = DefaultMapPrefs.selectedPackage(ctx)
+                group.setOnCheckedChangeListener(null)
+                group.removeAllViews()
+                val rows = mutableMapOf<Int, DefaultMapPrefs.Choice>()
+                choices.forEach { choice ->
+                    val row = android.widget.RadioButton(group.context).apply {
+                        id = View.generateViewId()
+                        text = choice.label + if (choice.installed) "" else " · 未安装"
+                        minHeight = (48 * resources.displayMetrics.density).toInt()
+                        setTextColor(status.textColors)
+                    }
+                    rows[row.id] = choice
+                    group.addView(row)
+                    if (choice.packageName == selected) { group.check(row.id); render(choice) }
+                }
+                group.setOnCheckedChangeListener { _, id ->
+                    rows[id]?.let { choice ->
+                        DefaultMapPrefs.select(ctx, choice)
+                        render(choice)
+                    }
+                }
+            }
+        }
     }
 
     private fun setupMapScale(view: View) {
@@ -580,14 +649,18 @@ class DefaultMapPanelFragment : SettingsPanelFragment() {
         val group = view.findViewById<android.widget.RadioGroup>(R.id.mapUiScaleGroup)
         fun idFor(percent: Int): Int = when (percent) {
             100 -> R.id.mapUiScale100
+            135 -> R.id.mapUiScale135
             150 -> R.id.mapUiScale150
+            160 -> R.id.mapUiScale160
             else -> R.id.mapUiScale125
         }
         group.check(idFor(MapDisplayPrefs.percent(ctx)))
         group.setOnCheckedChangeListener { _, id ->
             val percent = when (id) {
                 R.id.mapUiScale100 -> 100
+                R.id.mapUiScale135 -> 135
                 R.id.mapUiScale150 -> 150
+                R.id.mapUiScale160 -> 160
                 else -> 125
             }
             MapDisplayPrefs.setPercent(ctx, percent)

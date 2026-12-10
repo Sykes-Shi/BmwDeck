@@ -11,6 +11,7 @@ import android.os.BatteryManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.TypedValue
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -52,6 +53,7 @@ class DockActivity : CarAppearanceActivity() {
             return activity.ownsDock() && activity.route(input, at, scene, grant)
         }
         internal fun onControllerTouch(inDock: Boolean) {
+            CarControllerFocus.clearMapCard()
             showing.get()?.let { if (!inDock || !it.navigation.active) it.leaveDock() }
         }
     }
@@ -111,6 +113,7 @@ class DockActivity : CarAppearanceActivity() {
             noteMapInteraction()
         }
     }
+    private var renderedPointerSurface: PointerSurface? = null
     private var renderedVideoTarget: VideoBarControls.Target? = null
     private val backButton get() = findViewById<ImageView>(R.id.dockVideoBack)
     private val mapButton get() = findViewById<ImageView>(R.id.dockControllerMap)
@@ -183,6 +186,7 @@ class DockActivity : CarAppearanceActivity() {
             R.id.dockVideoBack -> renderedVideoTarget?.let { VirtualLauncher.sendDockVideoBack(it, allowed) }
             R.id.dockControllerMap -> VirtualLauncher.submitShortcut(CarShortcut.MAP, allowed)
             R.id.dockBaiduSuggestions -> dismissKeyboard(allowed)
+            is PointerSurface -> VirtualLauncher.startSurfacePointer(tag, allowed)
             is CheyuDockTool -> renderedVideoTarget?.let { VirtualLauncher.useCheyuTool(it, tag, allowed) }
             is ComponentName -> Bg.run("dock-controller-app") {
                 if (allowed()) VirtualLauncher.launchApp(tag, expectedSession = generation, expectedNavigation = nav)
@@ -214,7 +218,9 @@ class DockActivity : CarAppearanceActivity() {
                 lease = { scene() && sameApp() }
                 screenGrant = grant
                 renderHome()
-                select(appsContainer?.findViewWithTag<View>(CheyuDockTool.NEXT) ?: home)
+                refresh()
+                select(renderedPointerSurface?.let { appsContainer?.findViewWithTag<View>(it) }
+                    ?: appsContainer?.findViewWithTag<View>(CheyuDockTool.NEXT) ?: home)
                 pollHandler.postDelayed(checkGrant, 250)
                 val side = if (onRight) "右栏" else "左栏"
                 VirtualLauncher.logSink?.invoke("ROTARY: ${side}已选中 " + selectedTag)
@@ -553,7 +559,9 @@ class DockActivity : CarAppearanceActivity() {
     private fun refresh() {
         val container = appsContainer ?: return
         val target = VirtualLauncher.dockVideoBackTarget()
-        val targetChanged = renderedVideoTarget != target
+        val surface = VirtualLauncher.pointerSurface()
+        val targetChanged = renderedVideoTarget != target || renderedPointerSurface != surface
+        renderedPointerSurface = surface
         renderedVideoTarget = target
         val cheyu = target?.pkg == CarVideoSources.CHEYU
         backButton.contentDescription = if (cheyu) "车鱼视听返回上一级" else "优酷返回上一级"
@@ -569,6 +577,27 @@ class DockActivity : CarAppearanceActivity() {
         val density = resources.displayMetrics.density
         val iconPx = ((if (barForm) 32 else 30) * density).toInt()
         val pad = (6 * density).toInt()
+        if (surface != null) {
+            val button = TextView(this).apply {
+                tag = surface
+                text = surface.label
+                contentDescription = "开启" + surface.label
+                gravity = android.view.Gravity.CENTER
+                setTextColor(carPalette.focusContent(carPalette.text))
+                carPalette.focusButton(this, R.drawable.bg_dock_control, 8)
+                fitPointerLabel(designScale)
+                setOnClickListener {
+                    if (ownsDock()) {
+                        leaveDock()
+                        VirtualLauncher.startSurfacePointer(surface, ::ownsDock)
+                    }
+                }
+            }
+            val edge = (48 * density).toInt()
+            container.addView(button, LinearLayout.LayoutParams(
+                if (barForm) edge else LinearLayout.LayoutParams.MATCH_PARENT,
+                if (barForm) LinearLayout.LayoutParams.MATCH_PARENT else edge))
+        }
         if (target != null && cheyu) {
             for (tool in CheyuDockTool.entries) {
                 val button = TextView(this).apply {
@@ -577,9 +606,13 @@ class DockActivity : CarAppearanceActivity() {
                     contentDescription = tool.description
                     gravity = android.view.Gravity.CENTER
                     setTextColor(carPalette.focusContent(carPalette.text))
-                    setSingleLine()
-                    setAutoSizeTextTypeUniformWithConfiguration(8, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
                     carPalette.focusButton(this, R.drawable.bg_dock_control, 8)
+                    if (tool == CheyuDockTool.POINTER) {
+                        fitPointerLabel(designScale)
+                    } else {
+                        setSingleLine()
+                        setAutoSizeTextTypeUniformWithConfiguration(8, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+                    }
                     setOnClickListener {
                         if (ownsDock()) {
                             leaveDock()
@@ -622,4 +655,22 @@ class DockActivity : CarAppearanceActivity() {
     }
 
     override fun onBackPressed() = Unit // dock 常驻，不响应返回
+}
+
+/** Match the projected dock's pixel scale. Phone font scale must not enlarge a fixed-width rail. */
+private fun TextView.fitPointerLabel(scale: Float) {
+    maxLines = 1
+    includeFontPadding = false
+    val inset = (4f * scale).toInt().coerceAtLeast(1)
+    setPadding(inset, 0, inset, 0)
+    val preferred = (18f * scale).coerceAtLeast(9f)
+    setTextSize(TypedValue.COMPLEX_UNIT_PX, preferred)
+    val naturalWidth = paint.measureText(text.toString())
+    addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+        val available = right - left - compoundPaddingLeft - compoundPaddingRight
+        if (available > 0 && naturalWidth > 0f) {
+            val size = preferred * (available / naturalWidth).coerceAtMost(1f)
+            if (kotlin.math.abs(textSize - size) > 0.1f) setTextSize(TypedValue.COMPLEX_UNIT_PX, size)
+        }
+    }
 }

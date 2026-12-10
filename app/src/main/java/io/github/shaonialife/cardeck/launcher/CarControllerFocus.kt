@@ -11,6 +11,10 @@ internal class CarControllerFocus(private val onAppearance: ((View, Boolean) -> 
     companion object {
         private var owner = java.lang.ref.WeakReference<CarControllerFocus>(null)
 
+        fun clearMapCard() {
+            owner.get()?.let { if (it.selected?.id == io.github.shaonialife.cardeck.R.id.dashMapController) it.clear() }
+        }
+
         /** A recycled row can acquire a new action without losing its window. */
         fun clearIfSelected(view: View) {
             val cursor = owner.get() ?: return

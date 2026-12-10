@@ -1,5 +1,6 @@
 package io.github.shaonialife.cardeck.launcher
 
+import io.github.shaonialife.cardeck.render.ProjectionArea
 import io.github.shaonialife.cardeck.media.NetEaseCarEdition
 
 import android.annotation.SuppressLint
@@ -57,9 +58,12 @@ object VirtualLauncher {
         val generation: Long,
         @Volatile var carMapAvailable: Boolean = false,
         val controllerShortcuts: Boolean = false,
+        @Volatile var mapPackage: String = BaiduCruise.PACKAGE,
     ) {
         @Volatile var navigationRevision = 0L
         @Volatile var baiduAutoTile = false
+        // The default Baidu-only path starts with a new, empty display.
+        var backdropForMap: String? = mapPackage.takeIf { it == BaiduCruise.PACKAGE }
         val dashboardMapRequests = DashboardMapRequests()
         val baiduKeyboardLayout = BaiduKeyboardLayout()
     }
@@ -79,6 +83,18 @@ object VirtualLauncher {
     @Volatile private var settingsShortcut: ShortcutRequest? = null
     @Volatile private var mediaShortcut: ShortcutRequest? = null
     @Volatile private var lastShortcutMusic: String? = null
+    private class MediaLanding(
+        val session: Long,
+        val request: Long,
+        val display: Int,
+        val renderer: DualDisplayComposer,
+        val current: () -> Boolean,
+    ) {
+        val handoff = MediaPageHandoff(android.os.SystemClock.uptimeMillis())
+        var window: java.lang.ref.WeakReference<CarMediaActivity>? = null
+    }
+    @Volatile private var mediaLanding: MediaLanding? = null
+    private val mediaUi by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
 
     fun navigationRevision(): Long = launchSession.navigationRevision
 
@@ -389,22 +405,25 @@ object VirtualLauncher {
         mapLayoutListeners.forEach { runCatching { it(mapFullscreen) } }
     }
 
-    fun isMapPackage(packageName: String): Boolean = packageName == BaiduCruise.PACKAGE
+    fun isMapPackage(packageName: String): Boolean = packageName == launchSession.mapPackage
 
     fun defaultMapComponent(context: Context): ComponentName? = DefaultMapPrefs.resolve(context)
 
     /** Reconcile package changes with both the touch router and the drawn map tile. */
     fun refreshCarMapAvailability(context: Context): Boolean {
         val session = launchSession
+        val map = DefaultMapPrefs.selectedPackage(context)
         val available = defaultMapComponent(context) != null
         synchronized(navigationStateLock) {
-            if (launchSession !== session || appContextRef == null || session.carMapAvailable == available) return available
+            if (launchSession !== session || appContextRef == null || (session.mapPackage == map && session.carMapAvailable == available)) return available
+            session.mapPackage = map
+            session.baiduAutoTile = map == BaiduCruise.PACKAGE
             session.carMapAvailable = available
             session.navigationRevision++
             if (dashboardMode || mapFullscreen) presentationRequests.incrementAndGet()
         }
-        if (launchSession !== session || session.carMapAvailable != available) return available
-        if (!available && mapFullscreen) showDashboard()
+        if (launchSession !== session || session.mapPackage != map || session.carMapAvailable != available) return available
+        if (mapFullscreen) showDashboard()
         else {
             if (dashboardMode) syncDashboard(true)
             notifyDashboard()
@@ -587,21 +606,33 @@ object VirtualLauncher {
     fun attach(
         context: Context,
         encoderSurface: Surface,
-        totalWidth: Int,
-        totalHeight: Int,
+        frameWidth: Int,
+        frameHeight: Int,
         densityDpi: Int,
         log: (String) -> Unit,
         independentControllerFocus: Boolean = false,
+        viewport: ProjectionArea? = null,
+        canContinueStartup: ((String) -> Boolean)? = null,
     ): Boolean {
         detach()
+        fun allowed(stage: String) = canContinueStartup?.invoke(stage) != false
+        if (!allowed("launcher_attach")) return false
+        val totalWidth = viewport?.width ?: frameWidth
+        val totalHeight = viewport?.height ?: frameHeight
         DefaultMapPrefs.clearLegacySelection(context)
         val session = LaunchSession(launchGenerations.incrementAndGet(), defaultMapComponent(context) != null,
-            controllerShortcuts = independentControllerFocus)
+            controllerShortcuts = independentControllerFocus, mapPackage = DefaultMapPrefs.selectedPackage(context))
         synchronized(navigationStateLock) {
             launchSession = session
             AppOrientationCompat.beginSession()
         }
-        log("MAP: 百度地图汽车版可用=${session.carMapAvailable}")
+        // Only the attaching thread may tear down published displays or join the GL thread.
+        fun stoppedBefore(stage: String): Boolean {
+            if (allowed(stage)) return false
+            if (launchSession === session) detach()
+            return true
+        }
+        log("MAP: 中控默认地图=${session.mapPackage} 可用=${session.carMapAvailable}")
         mapDensityDpi = MapDisplayPrefs.densityDpi(context)
         appliedMapDpi = mapDensityDpi
         wideBaiduCruise = MapDisplayPrefs.wideCruise(context)
@@ -701,6 +732,7 @@ object VirtualLauncher {
         ) {
             val deadline = SystemClock.uptimeMillis() + 2_500L
             while (svc == null && SystemClock.uptimeMillis() < deadline) {
+                if (stoppedBefore("wait_display_service")) return false
                 CarInputClient
                     .ensure(context)
                 Thread.sleep(150)
@@ -708,17 +740,19 @@ object VirtualLauncher {
             }
         }
         val useTrusted = svc != null
+        if (stoppedBefore("start_composer")) return false
         log("LAUNCHER: 虚拟屏模式=${if (useTrusted) "受信屏(shell)" else "应用屏(回退)"}")
 
         nativeAppDpi = appNativeDensity
         supersampledAppDpi = appHiDensity
-        val composer = DualDisplayComposer(encoderSurface, totalWidth, totalHeight, dockAtBottom, appNativeDensity)
+        val composer = DualDisplayComposer(encoderSurface, frameWidth, frameHeight, dockAtBottom, appNativeDensity, viewport)
         composer.targetFps =
             DisplayPrefs
                 .fps(context)
         this.composer = composer
         val displaysCreated = arrayOf(false)
-        composer.onSurfacesReady = { dockSurface, appSurface, appHiSurface, mapSurface ->
+        composer.onSurfacesReady = surfaces@{ dockSurface, appSurface, appHiSurface, mapSurface ->
+            if (!allowed("display_surfaces")) return@surfaces
             // 优先：Shizuku shell 创建受信虚拟屏（VIRTUAL_DISPLAY_FLAG_TRUSTED）——
             // 允许第三方应用的新任务落在该屏；解决「应用内跳转的任务被重定向到手机主屏」。
             var viaService = false
@@ -738,7 +772,10 @@ object VirtualLauncher {
                                 .onSuccess { log("LAUNCHER: 已释放残留虚拟屏 ${stale.name}#${stale.displayId}") }
                         }
                     Thread.sleep(150) // 等系统完成注销
+                    if (!allowed("trusted_dock")) return@surfaces
                     fun interactive(name: String, width: Int, height: Int, dpi: Int, surface: android.view.Surface): Int {
+                        // A skipped mandatory display follows the existing partial-allocation cleanup.
+                        if (!allowed("trusted_display")) return -1
                         if (independentControllerFocus && android.os.Build.VERSION.SDK_INT >= 34) {
                             val id = runCatching { svc!!.createControllerDisplay(name, width, height, dpi, surface) }.getOrDefault(-1)
                             if (id > 0) return id
@@ -790,6 +827,7 @@ object VirtualLauncher {
                         } else {
                             -1
                         }
+                    val reportDisplayFailures = allowed("trusted_displays_ready")
                     if (dockId >= 0 && appId >= 0) {
                         dockDisplayId = dockId
                         appDisplayId = appId
@@ -799,7 +837,7 @@ object VirtualLauncher {
                             appHiDisplayId = appHiId
                             appHiDisplayW = appHiWidth
                             appHiDisplayH = appHiHeight
-                        } else if (appHiSurface != null) {
+                        } else if (appHiSurface != null && reportDisplayFailures) {
                             log("LAUNCHER: 超采样屏创建失败——本次会话全部走原生屏")
                         }
                         if (mapId >= 0) {
@@ -807,7 +845,7 @@ object VirtualLauncher {
                             // 创建尺寸=应用区全尺寸（resizeMapDisplay 的幂等基线）
                             mapDisplayW = appWidth
                             mapDisplayH = appHeightPx
-                        } else if (mapSurface != null) {
+                        } else if (mapSurface != null && reportDisplayFailures) {
                             log("LAUNCHER: 地图屏创建失败——仪表盘无地图 tile")
                         }
                         viaService = true
@@ -816,10 +854,10 @@ object VirtualLauncher {
                         // 返回 null**（不抛异常）——整体回退时不打这条，日志里只剩
                         // 「回退」两个字，无法判断是哪块屏被拒（华为 Mate30Pro/EMUI12
                         // 2026-10-20 实测定位）
-                        if (dockId < 0) {
+                        if (dockId < 0 && reportDisplayFailures) {
                             log("LAUNCHER: 受信屏 CarPlayDock 创建失败（createVirtualDisplay 返回 null——ROM 限制 shell 侧虚拟屏？）")
                         }
-                        if (appId < 0) {
+                        if (appId < 0 && reportDisplayFailures) {
                             log("LAUNCHER: 受信屏 CarPlayApp 创建失败（同上）")
                         }
                         // 半成功：释放已建的
@@ -832,6 +870,7 @@ object VirtualLauncher {
             }
             if (viaService) {
                 displaysViaService = true
+                if (!allowed("trusted_displays_ready")) return@surfaces
                 log(
                     "LAUNCHER: 三屏创建(受信) dock=$dockDisplayId(${dockWidthPx}px) " +
                         "app=$appDisplayId(${appWidth}x$appHeightPx @${appNativeDensity}dpi) " +
@@ -853,6 +892,7 @@ object VirtualLauncher {
                 LetterboxHintController.scheduleProbe(context, "会话建立")
             } else {
                 // 回退：应用侧 PUBLIC 屏（应用内跳转任务会逃逸到手机主屏，尽量可用的降级形态）
+                if (!allowed("public_dock")) return@surfaces
                 val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
                 // Keep all car activities off the handset when the public projection displays are removed.
                 val displayFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or CAR_DISPLAY_CONTENT_FLAGS
@@ -867,6 +907,7 @@ object VirtualLauncher {
                         null,
                         null,
                     )
+                if (!allowed("public_app")) return@surfaces
                 appDisplay =
                     dm.createVirtualDisplay(
                         "CarPlayApp",
@@ -879,6 +920,7 @@ object VirtualLauncher {
                         null,
                     )
                 if (appHiSurface != null) {
+                    if (!allowed("public_app_hi")) return@surfaces
                     appHiDisplay =
                         dm.createVirtualDisplay(
                             "CarPlayAppHi",
@@ -899,6 +941,7 @@ object VirtualLauncher {
                 // 回退形态曾完全不建地图屏——受信创建在 EMUI12 上静默失败后，仪表盘
                 // 就永远没有地图 tile（2026-10-20 华为 Mate30Pro 实测）。
                 if (mapSurface != null) {
+                    if (!allowed("public_map")) return@surfaces
                     mapDisplay =
                         dm.createVirtualDisplay(
                             "CarPlayMap",
@@ -943,6 +986,7 @@ object VirtualLauncher {
                 appWidth,
                 appHeightPx,
             )
+            if (stoppedBefore("display_setup")) return false
             // 分屏把手位置推给合成器（覆盖默认中线公式；拖动时 previewDashSplit 持续更新）
             composer.setTileEdgeOverride(dashSplitPos - DASH_GAP_PX / 2f)
             if (!displaysCreated[0]) {
@@ -957,6 +1001,7 @@ object VirtualLauncher {
             // 点击漂移、点不到目标」，退回桌面也仍是旋转态（2026-10-18 实测）。
             // 缩在 letterbox 里（见下方 aspectRatio）才是车机该有的形态。
             applyIgnoreOrientationRequest(appDisplayId, appHiDisplayId, mapDisplayId)
+            if (stoppedBefore("letterbox_setup")) return false
             // 放宽竖屏应用的 letterbox 窗口（默认窄条 → 手机宽度）；断开时还原（detach）
             Shell.exec("cmd window set-letterbox-style --aspectRatio $LETTERBOX_ASPECT_RATIO")
             log(
@@ -971,8 +1016,11 @@ object VirtualLauncher {
             val selfPkg = context.packageName
             gridDisplayId = if (appHiDisplayId >= 0) appHiDisplayId else appDisplayId
             composer.requestActiveApp(appHiDisplayId >= 0)
+            if (stoppedBefore("dock_activity")) return false
             val dockOk = startOn(dockDisplayId, "$selfPkg/${DockActivity::class.java.name}")
+            if (stoppedBefore("grid_activity")) return false
             val gridOk = startOn(gridDisplayId, "$selfPkg/${GridActivity::class.java.name}")
+            if (stoppedBefore("publish_desktop")) return false
             synchronized(navigationStateLock) {
                 if (launchSession !== session) return false
                 if (dockOk && gridOk) ProjectionAppMobileData.start(context.applicationContext, session.generation)
@@ -984,6 +1032,7 @@ object VirtualLauncher {
             // 暗幕组件就绪（常亮+暗幕功能；主界面开关控制启停）
             ScreenDimmer
                 .attach(context)
+            if (dockOk && gridOk) VoiceCarMap.observePhone(context, session.generation, log)
             dockOk && gridOk
         } catch (error: IllegalStateException) {
             log("LAUNCHER: GL 合成器启动失败 - ${error.message}")
@@ -1002,6 +1051,7 @@ object VirtualLauncher {
             shortcutGate.reset()
             settingsShortcut = null
             mediaShortcut = null
+            mediaLanding = null
             AppOrientationCompat.endSession()
             // 先使排队操作失效，并让实时切换立即看到连接结束。
             launchSession = LaunchSession(launchGenerations.incrementAndGet())
@@ -1232,7 +1282,7 @@ object VirtualLauncher {
         if (fullscreen && !launchSession.carMapAvailable) return
         if (mapDisplayId <= 0) return
         if (fullscreen) {
-            selectAppRail(mapDisplayId, BaiduCruise.PACKAGE)
+            selectAppRail(mapDisplayId, launchSession.mapPackage)
         } else if (mapFullscreen) {
             if (dashboardMode) selectAppRail(gridDisplayId, DASHBOARD_RAIL) else selectAppRail()
         }
@@ -1403,11 +1453,39 @@ object VirtualLauncher {
         }
     }
 
+    /** Place the active task on its final landscape surface in one configuration change. */
+    internal fun receiveVoiceMap(task: Int, display: Int, valid: () -> Boolean): Boolean = mapLaunchLock.withLock {
+        val session = launchSession
+        val scene = presentationRevision()
+        fun current() = mapDisplayId == display && display > 0 && launchSession === session &&
+            presentationRevision() == scene && valid()
+        if (!current()) return false
+        resizeMapDisplay(true)
+        try {
+            if (!current()) return false
+            val moved = Shell.exec("am display move-stack $task $display 2>&1", 4000)
+            for (attempt in 0..6) {
+                if (!current()) return false
+                if (currentMapPlacement(display, BaiduCruise.PACKAGE).activity?.taskId == task && current()) {
+                    setMapFullscreen(true)
+                    return true
+                }
+                if (!moved.ok) break
+                android.os.SystemClock.sleep(220)
+            }
+            return false
+        } finally {
+            if (launchSession === session && mapDisplayId == display && presentationRevision() == scene && !mapFullscreen) {
+                resizeMapDisplay(false)
+            }
+        }
+    }
+
     /**
      * 地图应用启动到地图屏（全屏形态）：resize 地图屏 → 启动 → 合成器全屏布局。
      */
     private fun launchMapOnMapDisplay(component: ComponentName, session: LaunchSession, presentation: Long): Boolean {
-        if (component.packageName != BaiduCruise.PACKAGE || launchSession !== session ||
+        if (component.packageName != session.mapPackage || launchSession !== session ||
             presentationRequests.get() != presentation || !session.carMapAvailable) return false
         val targetDisplay = mapDisplayId
         fun current(): Boolean = launchSession === session && mapDisplayId == targetDisplay &&
@@ -1416,20 +1494,21 @@ object VirtualLauncher {
         notifyDashboard()
         setMapFullscreen(true, invalidateRequest = false)
         val target = component.flattenToShortString()
-        val ctx = appContextRef
-        val baidu = currentBaiduPlacement(targetDisplay)
+        val ctx = appContextRef ?: return false
+        if (!current() || !prepareMapBackdrop(ctx, session, targetDisplay, component.packageName) || !current()) return false
+        val placement = currentMapPlacement(targetDisplay, component.packageName)
         if (!current()) return false
-        if (baidu.activity != null) {
+        if (placement.activity != null) {
             synchronized(runningApps) { runningApps.add(component) }
             notifyRunningAppsChanged()
             ctx?.let { ProjectionAppMobileData.note(it, session.generation, component.packageName) }
-            logSink?.invoke("MAP: 显示原百度任务 display=$targetDisplay task=${baidu.activity.taskId}")
+            logSink?.invoke("MAP: 显示原地图任务 display=$targetDisplay task=${placement.activity.taskId}")
             return true
         }
         if (!current()) return false
         val result =
             Shell.exec(
-                "am start -n $target --display $targetDisplay" + (baidu.taskId?.let { " --task $it" } ?: " -f 0x18000000"),
+                "am start -n ${shellArgument(target)} --display $targetDisplay" + (placement.taskId?.let { " --task $it" } ?: " -f 0x18000000"),
                 timeoutMs = 8000,
             )
         val ok = current() && result.ok && result.output.contains("Starting:", ignoreCase = true) &&
@@ -1497,7 +1576,7 @@ object VirtualLauncher {
             val component =
                 defaultMapComponent(ctx) ?: run {
                     refreshCarMapAvailability(ctx)
-                    logSink?.invoke("LAUNCHER: 请在手机安装百度地图汽车版")
+                    logSink?.invoke("LAUNCHER: 请安装或启用已选的中控地图")
                     return
                 }
             fun current(): Boolean = launchSession === session && appContextRef === ctx &&
@@ -1505,10 +1584,11 @@ object VirtualLauncher {
                 mapDisplayId == targetDisplay && dashboardMode && presentationRequests.get() == presentation &&
                 defaultMapComponent(ctx) == component
             if (!current()) return
-            session.baiduAutoTile = true
+            session.baiduAutoTile = component.packageName == BaiduCruise.PACKAGE
             resizeMapDisplay(fullscreen = false)
             if (!current()) return
-            val placement = currentBaiduPlacement(targetDisplay)
+            if (!prepareMapBackdrop(ctx, session, targetDisplay, component.packageName) || !current()) return
+            val placement = currentMapPlacement(targetDisplay, component.packageName)
             if (!current()) return
             placement.activity?.let { visible ->
                 ProjectionAppMobileData.note(ctx, session.generation, component.packageName)
@@ -1518,7 +1598,7 @@ object VirtualLauncher {
             if (!current()) return
             val target = component.flattenToShortString()
             val task = placement.taskId?.let { " --task $it" } ?: " -f 0x18000000"
-            val result = Shell.exec("am start -n $target --display $targetDisplay$task", timeoutMs = 8000)
+            val result = Shell.exec("am start -n ${shellArgument(target)} --display $targetDisplay$task", timeoutMs = 8000)
             if (!current()) return
             val started = result.ok && result.output.contains("Starting:", true) && !result.output.contains("Error:", true)
             if (started) ProjectionAppMobileData.note(ctx, session.generation, component.packageName)
@@ -1532,9 +1612,30 @@ object VirtualLauncher {
 
     private fun shellArgument(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
-    private fun currentBaiduPlacement(display: Int): BaiduMapPlacement {
+    /**
+     * Lay a neutral Deck task above the previous provider and below the newly selected map.
+     * If the new app exits during startup, Android reveals this task and preserves the older route.
+     * All callers hold mapLaunchLock and verify the scene again after starting the backdrop.
+     */
+    private fun prepareMapBackdrop(ctx: Context, session: LaunchSession, display: Int, pkg: String): Boolean {
+        if (launchSession !== session || display <= 0 || display != mapDisplayId || session.mapPackage != pkg) return false
+        if (session.backdropForMap == pkg) return true
+        val component = ComponentName(ctx, MapBackdropActivity::class.java)
+        val result = Shell.exec(
+            "am start -n ${shellArgument(component.flattenToShortString())} --display $display " +
+                "--el mapSession ${session.generation}",
+            timeoutMs = 4000,
+        )
+        val started = result.ok && result.output.contains("Starting:", true) && !result.output.contains("Error", true)
+        if (started) session.backdropForMap = pkg
+        return started
+    }
+
+    private fun currentBaiduPlacement(display: Int) = currentMapPlacement(display, BaiduCruise.PACKAGE)
+
+    private fun currentMapPlacement(display: Int, pkg: String): BaiduMapPlacement {
         val dump = Shell.exec("dumpsys -t 2 activity activities", timeoutMs = 3000)
-        return if (dump.ok) baiduOnMapDisplay(display, dump.output) else BaiduMapPlacement()
+        return if (dump.ok) mapPackagePlacement(display, dump.output, pkg) else BaiduMapPlacement()
     }
 
     private fun shortcutCurrent(request: ShortcutRequest): Boolean =
@@ -1546,6 +1647,7 @@ object VirtualLauncher {
 
     /** A dashboard shortcut always names one of Baidu's saved commute destinations. */
     internal fun submitDashboardCommute(place: CommutePlace, live: () -> Boolean): Boolean {
+        if (!isMapPackage(BaiduCruise.PACKAGE)) return false
         val client = io.github.shaonialife.cardeck.SessionController.currentClient ?: run {
             logSink?.invoke("SHORTCUT: NAV dashboard=no-client")
             return false
@@ -1586,7 +1688,7 @@ object VirtualLauncher {
                         val states = ShortcutMusic.known.mapNotNull { pkg ->
                             io.github.shaonialife.cardeck.media.MediaSessionsState.forPackage(pkg)?.let { pkg to it.playing }
                         }.toMap()
-                        val target = ShortcutMusic.choose(
+                        val target = MusicSources.validate(ctx) ?: ShortcutMusic.choose(
                             io.github.shaonialife.cardeck.media.MediaSessionsState.nowPlaying?.pkg,
                             states.filterValues { it }.keys, states.keys, lastShortcutMusic,
                         ) { pkg -> ctx.packageManager.getLaunchIntentForPackage(pkg) != null }
@@ -1607,10 +1709,11 @@ object VirtualLauncher {
     private fun openShortcutMap(ctx: Context, request: ShortcutRequest) {
         val component = defaultMapComponent(ctx)
         if (component == null || mapDisplayId <= 0) {
-            showShortcutNotice(request, "请在手机安装百度地图汽车版")
+            showShortcutNotice(request, "请在手机安装或启用已选的中控地图")
             return
         }
         val place = request.ticket.place
+        if (place != null && component.packageName != BaiduCruise.PACKAGE) return
         AppOrientationCompat.awaitPending()
         var replacingRoute = false
         mapLaunchLock.withLock {
@@ -1618,16 +1721,17 @@ object VirtualLauncher {
             fun current(): Boolean = shortcutCurrent(request) && display > 0 && display == mapDisplayId &&
                 request.session.carMapAvailable && defaultMapComponent(ctx) == component
             if (!current()) return
-            val baidu = currentBaiduPlacement(display)
+            if (!prepareMapBackdrop(ctx, request.session, display, component.packageName) || !current()) return
+            val placement = currentMapPlacement(display, component.packageName)
             // The full-screen resize can briefly rebuild Baidu's guidance panel. Inspect the live tile first.
-            if (place != null && baidu.activity != null) {
-                replacingRoute = readCommuteGuidance(baidu.activity, display) == CommuteGuidance.ROUTE
+            if (place != null && placement.activity != null) {
+                replacingRoute = readCommuteGuidance(placement.activity, display) == CommuteGuidance.ROUTE
             }
-            val existing = baidu.taskId != null
+            val existing = placement.taskId != null
             if (!current()) return
-            val result = if (baidu.activity != null) null else Shell.exec(
+            val result = if (placement.activity != null) null else Shell.exec(
                 "am start -n ${shellArgument(component.flattenToShortString())} --display $display" +
-                    (baidu.taskId?.let { " --task $it" } ?: " -f 0x18000000"), 8_000)
+                    (placement.taskId?.let { " --task $it" } ?: " -f 0x18000000"), 8_000)
             if (!current()) return
             if (result != null && (!result.ok || !result.output.contains("Starting:", true) || result.output.contains("Error:", true))) {
                 showShortcutNotice(request, "车机地图未打开")
@@ -1647,7 +1751,7 @@ object VirtualLauncher {
     private fun openCommute(request: ShortcutRequest, place: CommutePlace, activeBeforeResize: Boolean) {
         val display = mapDisplayId
         fun current() = display > 0 && display == mapDisplayId && mapFullscreen && shortcutCurrent(request) &&
-            request.session.carMapAvailable
+            request.session.carMapAvailable && request.session.mapPackage == BaiduCruise.PACKAGE
         if (!current()) return
         val placement = currentBaiduPlacement(display)
         if (!current()) return
@@ -1709,7 +1813,7 @@ object VirtualLauncher {
         }
     }
 
-    private fun readCommuteGuidance(activity: BaiduMapActivity, display: Int): CommuteGuidance {
+    internal fun readCommuteGuidance(activity: BaiduMapActivity, display: Int): CommuteGuidance {
         val dump = Shell.exec(
             "dumpsys -t 1 activity ${shellArgument(activity.component)} | grep -E " +
                 shellArgument("^TASK | V[^ ]* .*app:id/($commuteViewIds)\\}"),
@@ -1724,6 +1828,7 @@ object VirtualLauncher {
 
     /** Called off the UI thread. Filter on-device to keep editor text and candidate addresses private. */
     internal fun baiduHasCarKeyboard(display: Int): Boolean {
+        if (!isMapPackage(BaiduCruise.PACKAGE)) return false
         if (display <= 0 || display != mapDisplayId || !mapFullscreen || !canRouteMapTouch()) return false
         val state = Shell.exec("dumpsys -t 1 input_method | grep -oE " +
             "'mCurTokenDisplayId=-?[0-9]+|mInputShown=(true|false)' | head -n 2", 1500)
@@ -1732,6 +1837,7 @@ object VirtualLauncher {
 
     /** Only resize the projected map. Its normal full-screen size comes from the user's original preference. */
     internal fun updateBaiduKeyboardLayout(display: Int, scene: Long, visible: Boolean): Boolean {
+        if (!isMapPackage(BaiduCruise.PACKAGE)) return false
         if (display <= 0 || display != mapDisplayId || scene != presentationRevision() || !mapFullscreen || !canRouteMapTouch()) return false
         val layout = launchSession.baiduKeyboardLayout
         if (layout.observe(scene, visible && mapDensityDpi > BaiduKeyboardLayout.SEARCH_DPI, SystemClock.elapsedRealtime())) {
@@ -1817,6 +1923,12 @@ object VirtualLauncher {
         fun current(): Boolean = allowed() && launchSession === session && appContextRef === ctx &&
             appDisplayId == targetDisplay && composer === targetComposer && presentationRequests.get() == presentation
         if (!current()) return false
+        val landing = MediaLanding(session.generation, presentation, targetDisplay, targetComposer, ::current)
+        synchronized(navigationStateLock) {
+            if (!current()) return false
+            mediaLanding = landing
+        }
+        mediaUi.post { advanceMediaLanding(landing) }
         val component = ComponentName(ctx, CarMediaActivity::class.java)
         val result = Shell.exec(
             "am start -n ${shellArgument(component.flattenToString())} --display $targetDisplay " +
@@ -1829,17 +1941,77 @@ object VirtualLauncher {
         if (ok) ProjectionAppMobileData.note(ctx, session.generation, target)
         if (!ok) {
             logSink?.invoke("MEDIA: 车载播放页未启动或连接已结束")
+            mediaUi.post { returnFromMedia(landing, "启动失败") }
             return false
         }
-        dashboardMode = false
-        mapFullscreen = false
-        notifyDashboard()
-        targetComposer.setTileLayout(DualDisplayComposer.TileLayout.HIDDEN)
-        targetComposer.requestActiveApp(false)
-        selectAppRail(targetDisplay, CarMediaActivity::class.java.name)
-        LetterboxHintController.clear()
-        logSink?.invoke("MEDIA: 车载播放页已打开 display=$targetDisplay target=$target")
+        logSink?.invoke("MEDIA: 播放页启动已受理 display=$targetDisplay request=$presentation")
         if (target in ShortcutMusic.known) lastShortcutMusic = target
+        return true
+    }
+
+    internal fun mediaWindowOpened(activity: CarMediaActivity, session: Long, request: Long): Boolean {
+        val landing = mediaLanding ?: return false
+        if (landing.session != session || landing.request != request || landing.display != activity.display?.displayId ||
+            !landing.current()) return false
+        landing.window = java.lang.ref.WeakReference(activity)
+        return true
+    }
+
+    internal fun mediaWindowDrawn(activity: CarMediaActivity, request: Long): Boolean {
+        val landing = mediaLanding ?: return false
+        if (landing.request != request || landing.window?.get() !== activity || !landing.current()) return false
+        return landing.handoff.onWindowDrawn(landing.renderer.nativeAppFrame())
+    }
+
+    /** Poll only while a media page is changing, on the main thread. Retain the old scene until ready. */
+    private fun advanceMediaLanding(landing: MediaLanding) {
+        if (mediaLanding !== landing || !landing.current()) return
+        val renderer = landing.renderer
+        val presented = renderer.drawnAppRail?.let {
+            it.displayId == landing.display && it.revision == landing.request && !it.map && !it.dashboard
+        } == true
+        when (landing.handoff.advance(android.os.SystemClock.uptimeMillis(), renderer.nativeAppFrame(), presented)) {
+            MediaPageHandoff.Action.SELECT -> {
+                dashboardMode = false
+                mapFullscreen = false
+                notifyDashboard()
+                renderer.setTileLayout(DualDisplayComposer.TileLayout.HIDDEN)
+                renderer.requestActiveApp(false, landing.handoff.baseFrame)
+                selectAppRail(landing.display, CarMediaActivity::class.java.name)
+                LetterboxHintController.clear()
+            }
+            MediaPageHandoff.Action.REQUEST_KEYFRAME -> {
+                val requested = io.github.shaonialife.cardeck.SessionController.videoSender?.requestKeyFrame() == true
+                logSink?.invoke("MEDIA: 播放页画面已合成 request=${landing.request} keyFrame=$requested")
+                return
+            }
+            MediaPageHandoff.Action.RETURN_HOME -> {
+                returnFromMedia(landing, "播放页画面超时")
+                return
+            }
+            MediaPageHandoff.Action.DONE -> return
+            MediaPageHandoff.Action.WAIT -> Unit
+        }
+        mediaUi.postDelayed({ advanceMediaLanding(landing) }, 40L)
+    }
+
+    internal fun hasMediaRequest(session: Long, request: Long): Boolean =
+        mediaLanding?.let { it.session == session && it.request == request } == true
+
+    internal fun backFromCarMedia(session: Long, request: Long): Boolean {
+        val landing = mediaLanding ?: return false
+        if (landing.session != session || landing.request != request) return false
+        if (landing.window?.get()?.dismissMusicSources() == true) return true
+        return returnFromMedia(landing, "实体 BACK")
+    }
+
+    private fun returnFromMedia(landing: MediaLanding, reason: String): Boolean {
+        if (mediaLanding !== landing || !landing.current() ||
+            !presentationRequests.compareAndSet(landing.request, landing.request + 1)) return false
+        mediaLanding = null
+        showDashboard()
+        landing.window?.get()?.finish()
+        logSink?.invoke("MEDIA: 已返回首页 request=${landing.request} reason=$reason")
         return true
     }
 
@@ -1869,7 +2041,8 @@ object VirtualLauncher {
         } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
             return false
         }
-        if (BaiduCruise.isExcludedCarMap(info.packageName, info.category)) return false
+        if (!isMapPackage(info.packageName) &&
+            (info.packageName == BaiduCruise.PACKAGE || BaiduCruise.isExcludedCarMap(info.packageName, info.category))) return false
         val presentation = presentationRequests.incrementAndGet()
         if (appDisplayId < 0) return false
         val car = if (component.packageName == NetEaseCarEdition.MOBILE) appContextRef?.let(NetEaseCarEdition::launcher) else null
@@ -1887,7 +2060,7 @@ object VirtualLauncher {
         // 执行器单线程 FIFO，正常情况下覆盖早已写完，这里立即返回。
         AppOrientationCompat.awaitPending()
         if (launchSession !== session || presentationRequests.get() != presentation ||
-            BaiduCruise.isExcludedCarMap(component.packageName)
+            (!isMapPackage(component.packageName) && (component.packageName == BaiduCruise.PACKAGE || BaiduCruise.isExcludedCarMap(component.packageName)))
         ) return false
         // 地图应用 → 地图屏全屏（任务常驻地图屏；从桌面 grid 点击同样去地图屏，
         // 与仪表盘共用同一任务，导航状态不丢）
@@ -1924,16 +2097,16 @@ object VirtualLauncher {
         if (!current()) return false
         val result =
             if (onTarget) {
-                Shell.exec("am start -n $target --display $targetDisplay", timeoutMs = 8000)
+                Shell.exec("am start -n ${shellArgument(target)} --display $targetDisplay", timeoutMs = 8000)
             } else {
                 // MULTIPLE_TASK：即使该应用在其他屏有任务，也强制在目标屏新建实例
-                Shell.exec("am start -n $target --display $targetDisplay -f 0x18000000", timeoutMs = 8000)
+                Shell.exec("am start -n ${shellArgument(target)} --display $targetDisplay -f 0x18000000", timeoutMs = 8000)
             }
         if (!current()) return false
         var ok = result.ok && result.output.contains("Starting:", ignoreCase = true) && !result.output.contains("Error:", true)
         if (!ok && onTarget && current()) {
             // 复用路径失败（任务可能已被系统移走）：退回 MULTIPLE_TASK 新建
-            val retry = Shell.exec("am start -n $target --display $targetDisplay -f 0x18000000", timeoutMs = 8000)
+            val retry = Shell.exec("am start -n ${shellArgument(target)} --display $targetDisplay -f 0x18000000", timeoutMs = 8000)
             ok = current() && retry.ok && retry.output.contains("Starting:", ignoreCase = true) && !retry.output.contains("Error:", true)
         }
         logSink?.invoke(
@@ -2023,6 +2196,7 @@ object VirtualLauncher {
 
     private fun scanLaunchableApps(context: Context): List<AppEntry> {
         val pm = context.packageManager
+        val map = DefaultMapPrefs.selectedPackage(context)
         val intent =
             android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
                 addCategory(android.content.Intent.CATEGORY_LAUNCHER)
@@ -2032,10 +2206,11 @@ object VirtualLauncher {
             .queryIntentActivities(intent, 0)
             .asSequence()
             .map { it.activityInfo }
-            .filter { it.packageName != context.packageName && !BaiduCruise.isExcludedCarMap(it.packageName, it.applicationInfo.category) }
+            .filter { it.packageName != context.packageName && (it.packageName == map ||
+                (it.packageName != BaiduCruise.PACKAGE && !BaiduCruise.isExcludedCarMap(it.packageName, it.applicationInfo.category))) }
             // Keep frequently projected apps selectable on phones with many launcher entries.
             .filterIndexed { index, info ->
-                index < 200 || info.packageName == BaiduCruise.PACKAGE ||
+                index < 200 || info.packageName == map ||
                     info.packageName == CarVideoSources.CHEYU || info.packageName == "com.ss.android.ugc.aweme"
             }
             .map { info ->
@@ -2235,9 +2410,13 @@ object VirtualLauncher {
     }
 
     private fun appToolNotice(target: VideoBarControls.Target, text: String, pointerHint: Boolean = false) {
-        val renderer = composer ?: return
         if (target.revision != presentationRevision() || !isCurrentSession(target.generation)) return
-        val notice = ShortcutNotice.create(text, streamWidthPx, streamHeightPx) ?: return
+        showPointerNotice(text, pointerHint)
+    }
+
+    private fun showPointerNotice(text: String, pointerHint: Boolean) {
+        val renderer = composer ?: return
+        val notice = ShortcutNotice.create(text, streamWidthPx, streamHeightPx, pointerHint) ?: return
         if (pointerHint) renderer.appPointerHint = notice
         renderer.shortcutNotice = notice
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
@@ -2281,9 +2460,122 @@ object VirtualLauncher {
         }
     }
 
+    internal fun pointerSurface(): PointerSurface? = synchronized(appRailLock) {
+        val scene = appRail.scene ?: return@synchronized null
+        when {
+            scene.key == DASHBOARD_RAIL && scene.display == gridDisplayId && dashboardMode &&
+                !mapFullscreen && canRouteMapTouch() && tileSlideFraction == 0f -> PointerSurface.MAP
+            scene.key == NetEaseCarEdition.CAR && scene.display == activeAppDisplayId() &&
+                !dashboardMode && !mapFullscreen -> PointerSurface.NETEASE
+            else -> null
+        }
+    }
+
+    internal fun markMapCardFocus(focused: Boolean) {
+        composer?.mapCardFocused = focused
+        if (focused && pointerSurface() == PointerSurface.MAP) {
+            showPointerNotice("地图卡 · 按下开启指针", pointerHint = true)
+        }
+    }
+
+    private var rotaryMusicScene = -1L
+
+    internal fun startSurfacePointer(surface: PointerSurface, allowed: () -> Boolean) {
+        val renderer = composer ?: return
+        val ctx = appContextRef ?: return
+        if (surface != pointerSurface() || !allowed()) return
+        val map = surface == PointerSurface.MAP
+        val pkg = if (map) defaultMapComponent(ctx)?.packageName ?: return else NetEaseCarEdition.CAR
+        val display = if (map) mapDisplayId else activeAppDisplayId()
+        val size = hintDisplaySize(display) ?: return
+        val generation = sessionGeneration()
+        val presentation = presentationRevision()
+        val railGeneration = appRailFrame?.sceneGeneration ?: return
+        val hi = !map && renderer.isActiveAppHi()
+        val client = io.github.shaonialife.cardeck.SessionController.currentClient
+        val guarded = client != null && io.github.shaonialife.cardeck.airplay.BmwControlIapCompatibility.matches(client.receiverIdentity())
+        val grant = client?.controllerInputRevision
+        fun current() = allowed() && composer === renderer && isCurrentSession(generation) &&
+            presentationRevision() == presentation && appRailFrameCurrent(railGeneration) && pointerSurface() == surface &&
+            (!map || isMapPackage(pkg)) && hintDisplaySize(display) == size &&
+            client === io.github.shaonialife.cardeck.SessionController.currentClient &&
+            client?.cancelled != true && (!guarded || grant != null && client?.controllerInputRevision == grant)
+        if (!current() || !appToolPending.compareAndSet(false, true)) return
+        val revision = pointerRevision.get()
+        setAppRailExpanded(false, railGeneration)
+        Bg.run("car-surface-pointer") {
+            try {
+                val target = projectedForeground(generation, presentation, display, hi)
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    if (!current() || pointerRevision.get() != revision) return@post
+                    if (target == null || target.pkg != pkg) {
+                        showPointerNotice("应用正在打开，请稍后再试", pointerHint = false)
+                        return@post
+                    }
+                    pointerGrant = ::current
+                    if (!map) rotaryMusicScene = railGeneration
+                    renderer.appPointer = CarAppPoint(target, size.first / 2, size.second / 2, surface, size.first, size.second)
+                    appToolNotice(target, "旋转左右移动 · 按下换纵向 · 方向键可直移 · 返回退出", pointerHint = true)
+                }
+            } finally { appToolPending.set(false) }
+        }
+    }
+
+    private fun routeSurfacePointer(renderer: DualDisplayComposer, point: CarAppPoint, input: CarControllerInput, allowed: () -> Boolean) {
+        if (!allowed() || pointerGrant?.invoke() != true || input.action == CarControllerAction.BACK) {
+            cancelAppPointer()
+            return
+        }
+        if (input.action != CarControllerAction.CONFIRM) {
+            renderer.appPointer = point.steer(input.action, input.steps)
+            return
+        }
+        if (point.axis == PointerAxis.HORIZONTAL) {
+            renderer.appPointer = point.copy(axis = PointerAxis.VERTICAL)
+            appToolNotice(point.target, "旋转上下移动 · 按下点击 · 返回退出", pointerHint = true)
+            return
+        }
+        if (!appToolPending.compareAndSet(false, true)) return
+        val target = point.target
+        fun current() = renderer.appPointer === point && composer === renderer && pointerGrant?.invoke() == true && allowed()
+        Bg.run("car-pointer-click") {
+            try {
+                if (!current()) return@run
+                // A fast move and press can arrive within a single rendered frame.
+                val until = SystemClock.uptimeMillis() + 220
+                while (renderer.drawnAppPointer !== point && current() && SystemClock.uptimeMillis() < until) {
+                    SystemClock.sleep(12)
+                }
+                if (renderer.drawnAppPointer !== point || !current()) return@run
+                val top = projectedForeground(target.generation, target.revision, target.display, target.hi)
+                if (top?.pkg != target.pkg || !current() || renderer.drawnAppPointer !== point) return@run
+                if (CarInputClient.service?.tap(target.display, point.x, point.y) != true) return@run
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    if (current()) {
+                        renderer.appPointer = point.copy(axis = PointerAxis.HORIZONTAL)
+                        appToolNotice(target, "已点击 · 旋转左右移动 · 返回退出", pointerHint = true)
+                    }
+                }
+            } finally { appToolPending.set(false) }
+        }
+    }
+
     internal fun routeAppPointer(input: CarControllerInput, allowed: () -> Boolean): Boolean {
         val renderer = composer ?: return false
-        val point = renderer.appPointer ?: return false
+        val point = renderer.appPointer
+        if (point == null) {
+            if ((input.action == CarControllerAction.NEXT || input.action == CarControllerAction.PREVIOUS) &&
+                pointerSurface() == PointerSurface.NETEASE && appRailFrame?.expanded == false &&
+                appRailFrame?.sceneGeneration != rotaryMusicScene) {
+                startSurfacePointer(PointerSurface.NETEASE, allowed)
+                return true
+            }
+            return false
+        }
+        if (point.surface != PointerSurface.VIDEO) {
+            routeSurfacePointer(renderer, point, input, allowed)
+            return true
+        }
         val target = point.target
         val area = appAreaRect() ?: return false
         val width = area.width().toInt().coerceAtLeast(1)
@@ -2335,13 +2627,18 @@ object VirtualLauncher {
     }
 
     private fun videoForeground(generation: Long, revision: Long, display: Int, hi: Boolean): VideoBarControls.Target? {
-        if (display <= 0 || dashboardMode || mapFullscreen) return null
+        if (dashboardMode || mapFullscreen) return null
+        return projectedForeground(generation, revision, display, hi)?.takeIf { it.pkg in VideoBarControls.packages }
+    }
+
+    private fun projectedForeground(generation: Long, revision: Long, display: Int, hi: Boolean): VideoBarControls.Target? {
+        if (display <= 0) return null
         val top = Shell.exec(
             "dumpsys -t 1 activity activities | ${CarAppForeground.ACTIVITY_FILTER}",
             timeoutMs = 1500,
         )
         if (!top.ok || top.output.contains("DUMP TIMEOUT")) return null
-        val active = CarAppForeground.foregroundOnDisplay(top.output, display) ?: return null
+        val active = CarAppForeground.topOnDisplay(top.output, display) ?: return null
         return VideoBarControls.Target(generation, revision, display, hi, active.component, active.task)
     }
 
@@ -2390,10 +2687,10 @@ object VirtualLauncher {
                     notifyRunningAppsChanged()
                 }
                 val point = renderer.appPointer
-                if (point != null && (point.target != nextTarget || pointerGrant?.invoke() != true)) {
+                if (point != null && ((point.surface == PointerSurface.VIDEO && point.target != nextTarget) || pointerGrant?.invoke() != true)) {
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
                         if (composer === renderer && renderer.appPointer === point &&
-                            (point.target != dockVideoBackTarget() || pointerGrant?.invoke() != true)) cancelAppPointer()
+                            ((point.surface == PointerSurface.VIDEO && point.target != dockVideoBackTarget()) || pointerGrant?.invoke() != true)) cancelAppPointer()
                     }
                 }
             }

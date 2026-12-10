@@ -6,12 +6,17 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import io.github.shaonialife.cardeck.MainActivity
 import io.github.shaonialife.cardeck.SessionController
+import io.github.shaonialife.cardeck.audio.CompatAudioMode
+import io.github.shaonialife.cardeck.audio.Id6AudioTrial
+import io.github.shaonialife.cardeck.util.Bg
 import io.github.shaonialife.cardeck.util.DebugFileLog
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 前台保活服务：连接建立期间以 connectedDevice 类型常驻，
@@ -72,18 +77,56 @@ class CarPlayService : Service() {
         )
         acquireLocks()
         // 授权结果在（用户刚确认投屏）时：升级前台类型再创建投影（try/catch 兜底不崩）
-        if (pendingProjectionResult != null) {
+        val result = pendingProjectionResult
+        if (intent?.action == ID6_AUDIO_CONSENT) {
+            val trial = pendingId6Audio.get()
+            if (trial != null && trial.id == intent.getStringExtra("requestId") &&
+                SessionController.availableId6AudioTrial() === trial.session
+            ) {
+                consumeId6AudioGrant(trial)
+            } else {
+                if (trial?.id == intent.getStringExtra("requestId")) pendingId6Audio.compareAndSet(trial, null)
+                if (mediaProjection != null) upgradeToProjection()
+                if (!SessionController.isSessionRunning() && !SessionController.sessionStarting.get()) {
+                    stopSelfResult(startId)
+                    return START_NOT_STICKY
+                }
+            }
+        } else if (result != null) {
+            pendingProjectionResult = null
             upgradeToProjection()
-            takeProjection()
+            takeProjection(result.first, result.second)
         } else if (mediaProjection != null) {
             upgradeToProjection()
         }
         return START_STICKY
     }
 
-    private fun takeProjection() {
-        val (code, data) = pendingProjectionResult ?: return
-        pendingProjectionResult = null
+    private fun consumeId6AudioGrant(grant: Id6AudioGrant) {
+        if (!upgradeToProjection()) {
+            pendingId6Audio.compareAndSet(grant, null)
+            SessionController.uiHintSink?.invoke("声音服务未就绪，可重新选择格式试播")
+            return
+        }
+        val projection = takeProjection(grant.code, grant.data)
+        if (projection == null) {
+            pendingId6Audio.compareAndSet(grant, null)
+            SessionController.uiHintSink?.invoke("声音授权未就绪，可重新选择格式试播")
+            return
+        }
+        val app = applicationContext
+        Bg.run("id6-sound-trial") {
+            try {
+                if (!SessionController.startId6AudioTrial(app, grant.session, projection, grant.mode)) {
+                    runCatching { projection.stop() }
+                }
+            } finally {
+                pendingId6Audio.compareAndSet(grant, null)
+            }
+        }
+    }
+
+    private fun takeProjection(code: Int, data: Intent): MediaProjection? =
         try {
             val manager =
                 getSystemService(Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
@@ -106,12 +149,13 @@ class CarPlayService : Service() {
             } else {
                 fileLog("SVC: getMediaProjection 返回 null（授权结果已失效？）")
             }
+            projection
         } catch (error: Exception) {
             fileLog("SVC: getMediaProjection 失败 - ${error.message ?: error.javaClass.simpleName}")
+            null
         }
-    }
 
-    private fun upgradeToProjection() {
+    private fun upgradeToProjection(): Boolean =
         try {
             androidx.core.app.ServiceCompat.startForeground(
                 this,
@@ -120,10 +164,11 @@ class CarPlayService : Service() {
                 android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
             )
+            true
         } catch (error: Exception) {
             fileLog("SVC: 升级 mediaProjection FGS 类型失败 - ${error.message}")
+            false
         }
-    }
 
     override fun onDestroy() {
         SessionController.stopVpnCoexistence()
@@ -146,6 +191,31 @@ class CarPlayService : Service() {
     companion object {
         private const val CHANNEL_ID = "carplay_connection"
         private const val NOTIFICATION_ID = 1
+        private const val ID6_AUDIO_CONSENT = "id6_audio_consent"
+        private data class Id6AudioGrant(
+            val session: Id6AudioTrial,
+            val mode: CompatAudioMode,
+            val code: Int,
+            val data: Intent,
+            val id: String = java.util.UUID.randomUUID().toString(),
+        )
+        private val pendingId6Audio = AtomicReference<Id6AudioGrant?>()
+
+        internal fun isPreparingTrial(trial: Id6AudioTrial): Boolean = pendingId6Audio.get()?.session === trial
+
+        internal fun startId6AudioTrial(context: Context, trial: Id6AudioTrial, mode: CompatAudioMode, code: Int, data: Intent) {
+            val grant = Id6AudioGrant(trial, mode, code, data)
+            val previous = pendingId6Audio.get()
+            if (previous?.session === trial || !pendingId6Audio.compareAndSet(previous, grant)) return
+            try {
+                context.startForegroundService(
+                    Intent(context, CarPlayService::class.java).setAction(ID6_AUDIO_CONSENT).putExtra("requestId", grant.id),
+                )
+            } catch (error: RuntimeException) {
+                pendingId6Audio.compareAndSet(grant, null)
+                throw error
+            }
+        }
 
         /** 镜像模式：授权后由 MainActivity 写入；服务重声明 FGS 类型后方可创建虚拟屏。 */
         @Volatile
@@ -160,6 +230,7 @@ class CarPlayService : Service() {
         }
 
         fun stop(context: Context) {
+            pendingId6Audio.set(null)
             context.stopService(Intent(context, CarPlayService::class.java))
         }
     }

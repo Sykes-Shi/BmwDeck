@@ -53,6 +53,7 @@ internal class PcmCaptureStats(private val windowMs: Long = 5_000L) {
     private var emptyReads = 0L
     private var errorReads = 0L
     private var latestComplete: Window? = null
+    private var previousComplete: Window? = null
 
     init {
         require(windowMs > 0L)
@@ -64,6 +65,7 @@ internal class PcmCaptureStats(private val windowMs: Long = 5_000L) {
         startedAt = nowElapsedMs
         lastReadAt = null
         latestComplete = null
+        previousComplete = null
         clearWindow(nowElapsedMs)
     }
 
@@ -96,6 +98,7 @@ internal class PcmCaptureStats(private val windowMs: Long = 5_000L) {
         }
         if (nowElapsedMs - start < windowMs) return null
         return window(nowElapsedMs).also {
+            previousComplete = latestComplete
             latestComplete = it
             clearWindow(nowElapsedMs)
         }
@@ -104,6 +107,18 @@ internal class PcmCaptureStats(private val windowMs: Long = 5_000L) {
     @Synchronized
     fun snapshot(nowElapsedMs: Long): Snapshot =
         Snapshot(runId, startedAt, nowElapsedMs, lastReadAt, startedAt?.let { window(nowElapsedMs) }, latestComplete)
+
+    /** Two populated silent windows and fresh, still-silent PCM in the current one. */
+    @Synchronized
+    fun sustainedSilence(nowMs: Long, sampleRate: Int, channels: Int): Boolean {
+        val last = lastReadAt ?: return false
+        if (nowMs - last !in 0L..500L || sampleValues == 0L || nonZeroValues != 0L ||
+            shortReads + emptyReads + errorReads != 0L) return false
+        val minimumSamples = sampleRate.toLong() * channels * windowMs * 8 / 10_000L
+        fun silent(w: Window?) = w != null && w.endElapsedMs - w.startElapsedMs in windowMs..(windowMs + 1_000L) &&
+            w.sampleValues >= minimumSamples && w.nonZeroValues == 0L && w.shortReads + w.emptyReads + w.errorReads == 0L
+        return silent(previousComplete) && silent(latestComplete)
+    }
 
     private fun window(nowElapsedMs: Long): Window =
         Window(

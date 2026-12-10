@@ -11,6 +11,8 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.util.Log
 import android.view.Surface
+import io.github.shaonialife.cardeck.launcher.PointerAxis
+import io.github.shaonialife.cardeck.launcher.PointerSurface
 import io.github.shaonialife.cardeck.launcher.VirtualLauncher
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -51,12 +53,18 @@ const val DASH_HANDLE_TOUCH_PX = 60f
  */
 class DualDisplayComposer(
     private val output: Surface,
-    private val outWidth: Int,
-    private val outHeight: Int,
+    frameWidth: Int,
+    frameHeight: Int,
     /** true：dock 是底部横条（竖屏车机）；false：dock 是左侧竖条（横屏车机）。 */
     private val dockAtBottom: Boolean = false,
     private val appDensityDpi: Int = 160,
+    viewport: ProjectionArea? = null,
 ) {
+    private val outWidth = viewport?.width ?: frameWidth
+    private val outHeight = viewport?.height ?: frameHeight
+    private val glLeft = viewport?.left ?: 0
+    private val glBottom = viewport?.glBottom(frameHeight) ?: 0
+
     /** 仪表盘↔桌面滑动进度（0=tile 原位，1=完全滑出左侧），由 GridActivity 随滑动驱动。 */
     @Volatile
     var tileSlideFraction: Float = 0f
@@ -109,7 +117,10 @@ class DualDisplayComposer(
             )
     }
 
-    internal val rotaryBrightnessProbe = RotaryBrightnessProbe()
+    internal val rotaryBrightnessProbe = RotaryBrightnessProbe { width, y, row ->
+        GLES20.glReadPixels(glLeft, glBottom + y, width, 1, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, row)
+        GLES20.glGetError() == GLES20.GL_NO_ERROR
+    }
     private val running = AtomicBoolean(false)
     private var glThread: Thread? = null
 
@@ -213,6 +224,7 @@ class DualDisplayComposer(
 
     @Volatile internal var appPointer: io.github.shaonialife.cardeck.launcher.CarAppPoint? = null
         set(value) { field = value; overlayDirty = true }
+    @Volatile internal var mapCardFocused = false
     @Volatile internal var appPointerHint: OverlayCard? = null
     @Volatile internal var drawnAppPointer: io.github.shaonialife.cardeck.launcher.CarAppPoint? = null
         private set
@@ -339,11 +351,15 @@ class DualDisplayComposer(
      * 平滑切换）；2s 超时兜底（目标屏迟迟不出帧也要把画面切过去）。
      * 无超采样屏（未创建）时恒为原生屏。
      */
-    fun requestActiveApp(hi: Boolean) {
+    internal fun nativeAppFrame(): Int = appInput?.frameCount ?: 0
+
+    fun requestActiveApp(hi: Boolean) = requestActiveApp(hi, null)
+
+    internal fun requestActiveApp(hi: Boolean, frameBeforeLaunch: Int?) {
         val target = if (!hasHiInput) false else hi
         if (activeAppHi == target && pendingTargetHi == null) return
         val targetInput = if (target) appHi else appInput
-        pendingBaseFrame = targetInput?.frameCount ?: 0
+        pendingBaseFrame = frameBeforeLaunch ?: targetInput?.frameCount ?: 0
         pendingSince = android.os.SystemClock.uptimeMillis()
         pendingTargetHi = target
         if (!hasHiInput) {
@@ -544,7 +560,7 @@ class DualDisplayComposer(
         val ouVideo = GLES20.glGetUniformLocation(overlayProgram, "uVideo")
         val ouRect = GLES20.glGetUniformLocation(overlayProgram, "uRect")
         val ouSourceMatrix = GLES20.glGetUniformLocation(overlayProgram, "uSourceMatrix")
-        var pointerTexture = 0
+        val pointerTextures = mutableMapOf<PointerAxis, Int>()
         val handleTextures = mutableMapOf<Pair<Int, Boolean>, Int>()
         val buttonTextures = mutableMapOf<VideoBarControls.Action, Int>()
 
@@ -665,7 +681,7 @@ class DualDisplayComposer(
             // 与裁剪区域完全不相交，整块被 discard（「地图卡不可见」根因）
             if (cornerRadius > 0f) {
                 GLES20.glUniform1i(uClipEnabled, 1)
-                GLES20.glUniform4f(uClipRect, x0, y0, x1, y1)
+                GLES20.glUniform4f(uClipRect, glLeft + x0, glBottom + y0, glLeft + x1, glBottom + y1)
                 GLES20.glUniform1f(uClipRadius, cornerRadius)
             } else {
                 GLES20.glUniform1i(uClipEnabled, 0)
@@ -729,7 +745,7 @@ class DualDisplayComposer(
                     pendingTargetHi = null
                 }
             }
-            GLES20.glViewport(0, 0, outWidth, outHeight)
+            GLES20.glViewport(glLeft, glBottom, outWidth, outHeight)
             GLES20.glClearColor(0.04f, 0.07f, 0.09f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             // 只对有新帧的输入 updateTexImage；已有内容的输入沿用旧纹理（画面持久）。
@@ -886,18 +902,41 @@ class DualDisplayComposer(
                 }
             }
             // 叠加卡片最后绘制（最上层，不受分支影响）：卡片坐标为输出画面坐标（顶部原点）
-            val point = appPointer?.takeIf { activeInput?.hasContent == true && matchesVideoTarget(it.target) &&
-                overlayCard == null && (shortcutNotice == null || shortcutNotice === appPointerHint) }
+            val mapTile = if (rail?.dashboard == true && layout == TileLayout.SPLIT && tileSlideFraction == 0f &&
+                map?.hasContent == true && !rail.expanded) DashboardTile.at(outWidth, outHeight, dockAtBottom, tileEdgeOverride, 0f) else null
+            val point = appPointer?.takeIf {
+                val targetVisible = when (it.surface) {
+                    PointerSurface.VIDEO -> activeInput?.hasContent == true && matchesVideoTarget(it.target)
+                    PointerSurface.NETEASE -> rail != null && !rail.expanded && rail.displayId == it.target.display &&
+                        activeInput?.hasContent == true && matchesVideoTarget(it.target)
+                    PointerSurface.MAP -> mapTile != null && VirtualLauncher.mapDisplayId == it.target.display &&
+                        VirtualLauncher.isCurrentSession(it.target.generation) && VirtualLauncher.presentationRevision() == it.target.revision
+                }
+                targetVisible && overlayCard == null && (shortcutNotice == null || shortcutNotice === appPointerHint)
+            }
             val video = currentVideoControls()?.takeIf { activeInput?.hasContent == true && point == null }
             video?.buttons?.forEach { button ->
                 val texture = buttonTextures.getOrPut(button.action) { uploadBitmap(0, VideoButtonArt.bitmaps.getValue(button.action)) }
                 drawOverlay(texture, button.left, button.top, button.right, button.bottom, activeInput, rail)
             }
-            if (point != null) {
-                if (pointerTexture == 0) pointerTexture = uploadBitmap(0, CarAppPointerArt.bitmap)
+            if (point != null || (mapCardFocused && mapTile != null && overlayCard == null)) {
+                val axis = point?.takeIf { it.surface != PointerSurface.VIDEO }?.axis ?: PointerAxis.STICK
+                val pointerTexture = pointerTextures.getOrPut(axis) { uploadBitmap(0, when (axis) {
+                    PointerAxis.HORIZONTAL -> CarAppPointerArt.horizontal
+                    PointerAxis.VERTICAL -> CarAppPointerArt.vertical
+                    PointerAxis.STICK -> CarAppPointerArt.bitmap
+                }) }
                 val radius = (minOf(outWidth - appLeft, projectedAppHeight) * .023f).coerceIn(8f, 28f)
-                val x = (rail?.contentLeft ?: appLeft) + point.x
-                val y = (rail?.contentTop ?: 0) + point.y
+                val (x, y) = when {
+                    point == null -> (mapTile!!.left + mapTile.right) / 2 to (mapTile.top + mapTile.bottom) / 2
+                    point.surface == PointerSurface.MAP && mapTile != null ->
+                        mapTile.left + point.x.toFloat() * (mapTile.right - mapTile.left) / point.width to
+                            mapTile.top + point.y.toFloat() * (mapTile.bottom - mapTile.top) / point.height
+                    point.surface == PointerSurface.NETEASE && rail != null ->
+                        rail.contentLeft + point.x.toFloat() * rail.contentWidth / point.width to
+                            rail.contentTop + point.y.toFloat() * rail.contentHeight / point.height
+                    else -> (rail?.contentLeft ?: appLeft) + point.x.toFloat() to (rail?.contentTop ?: 0) + point.y.toFloat()
+                }
                 drawOverlay(pointerTexture, x - radius, y - radius, x + radius, y + radius)
             }
             syncOverlayTexture()?.let { card ->
@@ -980,7 +1019,7 @@ class DualDisplayComposer(
             }
         } catch (_: InterruptedException) {
         } finally {
-            if (pointerTexture != 0) GLES20.glDeleteTextures(1, intArrayOf(pointerTexture), 0)
+            if (pointerTextures.isNotEmpty()) GLES20.glDeleteTextures(pointerTextures.size, pointerTextures.values.toIntArray(), 0)
             if (handleTextures.isNotEmpty()) GLES20.glDeleteTextures(handleTextures.size, handleTextures.values.toIntArray(), 0)
             if (buttonTextures.isNotEmpty()) GLES20.glDeleteTextures(buttonTextures.size, buttonTextures.values.toIntArray(), 0)
             if (overlayTexture != 0) {

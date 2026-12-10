@@ -14,6 +14,7 @@ import io.github.shaonialife.cardeck.SessionController
 import io.github.shaonialife.cardeck.input.CarShortcutLearning
 import io.github.shaonialife.cardeck.input.PhoneBixby
 import io.github.shaonialife.cardeck.input.SteeringDialProbe
+import io.github.shaonialife.cardeck.launcher.VoiceCarMap
 import io.github.shaonialife.cardeck.launcher.VirtualLauncher
 import io.github.shaonialife.cardeck.util.Bg
 import io.github.shaonialife.cardeck.input.ShortcutCalibration.Phase
@@ -56,11 +57,13 @@ internal class CarShortcutDialog(private val activity: AppCompatActivity) {
     private fun testBixby() {
         val generation = SessionController.shortcutCalibrationGeneration()
         Bg.run("bixby-phone-test") {
-            val result = PhoneBixby.open(activity.applicationContext, activity, generation) {
-                !activity.isFinishing && !activity.isDestroyed && (generation == null || VirtualLauncher.isCurrentSession(generation))
+            fun live() = !activity.isFinishing && !activity.isDestroyed && (generation == null || VirtualLauncher.isCurrentSession(generation))
+            VoiceCarMap.openAndFollow(activity.applicationContext, generation, ::live, SessionController::appendLog) {
+                val result = PhoneBixby.open(activity.applicationContext, activity, generation, ::live)
+                SessionController.appendLog("BMW-VOICE: phoneTest=${result.name}")
+                activity.runOnUiThread { if (!activity.isDestroyed) Toast.makeText(activity, result.hint, Toast.LENGTH_LONG).show() }
+                result == PhoneBixby.Result.VOICE || result == PhoneBixby.Result.HOME_SCREEN
             }
-            SessionController.appendLog("BMW-VOICE: phoneTest=${result.name}")
-            activity.runOnUiThread { if (!activity.isDestroyed) Toast.makeText(activity, result.hint, Toast.LENGTH_LONG).show() }
         }
     }
 

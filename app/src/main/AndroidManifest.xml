@@ -39,6 +39,14 @@
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.baidu.naviauto" />
         <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="geo" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.APP_MAPS" />
+        </intent>
+        <intent>
             <action android:name="android.net.VpnService" />
         </intent>
         <!-- 应用桌面需要枚举全部可启动应用（Android 11+ 包可见性） -->
@@ -122,6 +130,14 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:taskAffinity="${applicationId}.carMedia"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.CarPlaySender.Launcher" />
+
+        <activity
+            android:name=".launcher.MapBackdropActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.mapBackdrop"
             android:excludeFromRecents="true"
             android:theme="@style/Theme.CarPlaySender.Launcher" />
 

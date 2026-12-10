@@ -12,6 +12,16 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+/** A newer key or touch cancels a deferred BACK. Never replay it on another media page. */
+internal class MediaBackWindow {
+    private val latestInput = AtomicLong()
+    fun noteInput(): Long = latestInput.incrementAndGet()
+
+    fun accepts(ticket: Long?, ageMs: Long, ownsPage: () -> Boolean): Boolean =
+        ticket != null && ageMs in 800L until 2_000L && ticket == latestInput.get() && ownsPage()
+}
 
 /** Serialize physical control reports away from the AirPlay event reader. */
 internal object CarControllerRouter {
@@ -20,6 +30,7 @@ internal object CarControllerRouter {
         .apply { allowCoreThreadTimeOut(true) }
     private val main = Handler(Looper.getMainLooper())
     private val waitingOnUi = AtomicInteger()
+    private val mediaBackWindow = MediaBackWindow()
     @Volatile private var contentEpoch = 0L
 
     private fun targetDisplay(): Int = when {
@@ -35,9 +46,14 @@ internal object CarControllerRouter {
         val navigation = VirtualLauncher.navigationRevision()
         val presentation = VirtualLauncher.presentationRevision()
         val arrives = SystemClock.uptimeMillis()
-        fun sameScene() = live() && display == targetDisplay() && VirtualLauncher.appContext() != null &&
+        val order = mediaBackWindow.noteInput()
+        val mediaBack = order.takeIf {
+            input.action == CarControllerAction.BACK && VirtualLauncher.hasMediaRequest(generation, presentation)
+        }
+        fun samePresentation() = live() && VirtualLauncher.appContext() != null &&
             VirtualLauncher.isCurrentSession(generation) && VirtualLauncher.navigationRevision() == navigation &&
             VirtualLauncher.presentationRevision() == presentation
+        fun sameScene() = samePresentation() && display == targetDisplay()
         fun current() = sameScene() && SystemClock.uptimeMillis() - arrives < 800
         if (waitingOnUi.incrementAndGet() > 20) {
             waitingOnUi.decrementAndGet()
@@ -45,7 +61,18 @@ internal object CarControllerRouter {
         }
         main.post {
             waitingOnUi.decrementAndGet()
-            if (!current()) return@post
+            // The application display can change between the BACK report and this main-thread turn.
+            if (input.action == CarControllerAction.BACK && display != targetDisplay() &&
+                SystemClock.uptimeMillis() - arrives < 800 && samePresentation() &&
+                VirtualLauncher.backFromCarMedia(generation, presentation)) {
+                contentEpoch++
+                return@post
+            }
+            // A slow first draw can queue BACK beyond the normal input window. Keep the
+            // original display and media request, and let pointer or dock focus handle it first.
+            if (!current() && !mediaBackWindow.accepts(mediaBack, SystemClock.uptimeMillis() - arrives) {
+                    sameScene() && VirtualLauncher.hasMediaRequest(generation, presentation)
+                }) return@post
             when (input.action) {
                 CarControllerAction.NEXT -> VirtualLauncher.noteRotaryTurn(input.steps)
                 CarControllerAction.PREVIOUS -> VirtualLauncher.noteRotaryTurn(-input.steps)
@@ -59,6 +86,10 @@ internal object CarControllerRouter {
                 contentEpoch++
                 return@post
             }
+            if (input.action == CarControllerAction.BACK && VirtualLauncher.backFromCarMedia(generation, presentation)) {
+                contentEpoch++
+                return@post
+            }
             // A delayed app-directed turn must not land behind the newly focused dock.
             val epoch = contentEpoch
             submitToContent(input, display) { epoch == contentEpoch && current() }
@@ -66,6 +97,7 @@ internal object CarControllerRouter {
     }
 
     fun onTouchDown(inDock: Boolean) {
+        mediaBackWindow.noteInput()
         main.post { VirtualLauncher.cancelAppPointer(); DockActivity.onControllerTouch(inDock) }
     }
 

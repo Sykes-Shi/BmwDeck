@@ -2,7 +2,7 @@ package io.github.shaonialife.cardeck.launcher
 
 import android.content.Context
 
-/** The dashboard map is fixed. Desktop app selections, including an empty desktop, stay optional. */
+/** The dashboard follows the selected navigation provider. Desktop app selections, including an empty desktop, stay optional. */
 object DesktopApps {
     private const val PREFS_NAME = "settings"
     private const val KEY_SELECTED = "desktopApps"
@@ -16,6 +16,7 @@ object DesktopApps {
         return selectedDesktopComponents(
             apps.mapTo(linkedSetOf()) { it.component.flattenToString() },
             prefs.getStringSet(KEY_SELECTED, null),
+            DefaultMapPrefs.selectedPackage(context),
         )
     }
 
@@ -31,13 +32,13 @@ object DesktopApps {
     }
 }
 
-internal fun selectedDesktopComponents(available: Set<String>, saved: Set<String>?): Set<String> {
-    val carMap = available.firstOrNull { it.substringBefore('/') == BaiduCruise.PACKAGE }
+internal fun selectedDesktopComponents(available: Set<String>, saved: Set<String>?, mapPackage: String = BaiduCruise.PACKAGE): Set<String> {
+    val carMap = available.firstOrNull { it.substringBefore('/') == mapPackage }
     if (saved == null) return setOfNotNull(carMap)
     return saved.mapNotNullTo(linkedSetOf()) { component ->
         val pkg = component.substringBefore('/')
         when {
-            pkg == BaiduCruise.PACKAGE || BaiduCruise.isExcludedCarMap(pkg) -> carMap
+            pkg == mapPackage || pkg == BaiduCruise.PACKAGE || BaiduCruise.isExcludedCarMap(pkg) -> carMap
             component in available -> component
             else -> null
         }

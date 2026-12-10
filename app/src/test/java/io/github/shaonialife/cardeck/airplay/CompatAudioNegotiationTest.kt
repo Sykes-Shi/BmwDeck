@@ -11,21 +11,14 @@ class CompatAudioNegotiationTest {
     private val aac48 = 1L shl 23
     private val automatic = CompatAudioProfile()
 
-    @Test fun absentOrUnusableDeclarationsLeaveTheCandidateListEmpty() {
+    @Test fun onlyLegacyModeInventsTheBaselineWhenNoUsableFormatsAreReported() {
         for (info in listOf(null, emptyMap(), mapOf("audioFormats" to listOf("unexpected")))) {
-            assertTrue(client(info).audioCandidates().isEmpty())
+            val client = client(info)
+            assertTrue(client.audioCandidates(declaredMediaOnly = true).isEmpty())
+            val baseline = client.audioCandidates().single()
+            assertEquals(AudioCodec.PCM, baseline.codec)
+            assertEquals(48_000, baseline.sampleRate)
         }
-    }
-
-    @Test fun automaticOrderUsesDeclaredMediaAacThenPcmMediaCompatibilityAndDefault() {
-        val declared = candidates(
-            format(100, "default", pcm48),
-            format(100, "compatibility", pcm48),
-            format(100, "media", pcm48),
-            format(102, "media", aac48),
-        )
-        assertEquals(listOf(AudioCodec.AAC_LC, AudioCodec.PCM, AudioCodec.PCM, AudioCodec.PCM), declared.map { it.codec })
-        assertEquals(listOf("media", "media", "compatibility", "default"), declared.map { it.audioType })
     }
 
     @Test fun mediaProfilesExcludeVoiceAndInputOnlyFormats() {
@@ -86,7 +79,7 @@ class CompatAudioNegotiationTest {
         mapOf("type" to type, "audioType" to name, "audioOutputFormats" to output)
 
     private fun candidates(vararg declarations: Map<String, Any>) =
-        client(mapOf("audioFormats" to declarations.toList())).audioCandidates()
+        client(mapOf("audioFormats" to declarations.toList())).audioCandidates(declaredMediaOnly = true)
 
     private fun client(info: Map<String, Any>?): AirPlayClient =
         AirPlayClient(

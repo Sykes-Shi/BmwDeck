@@ -212,12 +212,21 @@
                                     android:gravity="center_vertical"
                                     android:paddingStart="13dp"
                                     android:paddingEnd="13dp"
-                                    android:text="车机侧声音 · 开启"
+                                    android:text="@string/connection_car_audio_on"
                                     android:textColor="@color/phone_hero_muted"
                                     android:textSize="11.5sp"
                                     android:textStyle="bold"
                                     android:visibility="gone"
                                     android:minHeight="30dp" />
+                                <TextView
+                                    android:id="@+id/gt5MainAudioHint"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="8dp"
+                                    android:text="@string/gt5_main_audio_hint"
+                                    android:textColor="@color/phone_hero_muted"
+                                    android:textSize="13sp"
+                                    android:visibility="gone" />
                                 <TextView
                                     android:id="@+id/btnResidualCleanup"
                                     android:layout_width="wrap_content"
@@ -247,6 +256,31 @@
                                     android:textColor="@color/phone_hero_muted"
                                     android:visibility="gone"
                                     android:backgroundTint="@color/phone_hero_plate" />
+                                <LinearLayout
+                                    android:id="@+id/gt5AudioRecovery"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="10dp"
+                                    android:orientation="vertical"
+                                    android:visibility="gone">
+                                    <TextView
+                                        android:layout_width="match_parent"
+                                        android:layout_height="wrap_content"
+                                        android:text="@string/gt5_audio_recovery_hint"
+                                        android:textColor="@color/phone_hero_muted"
+                                        android:textSize="13sp" />
+                                    <Button
+                                        android:id="@+id/btnRetryGt5Audio"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:layout_marginTop="4dp"
+                                        android:minHeight="48dp"
+                                        android:background="@drawable/bg_icon_tile"
+                                        android:backgroundTint="@color/phone_hero_plate"
+                                        android:paddingHorizontal="20dp"
+                                        android:text="@string/gt5_audio_recovery"
+                                        android:textColor="@color/phone_hero_muted" />
+                                </LinearLayout>
                             </LinearLayout>
                         </LinearLayout>
                         <LinearLayout
@@ -1022,7 +1056,7 @@
                             android:gravity="center_vertical|start"
                             android:minHeight="48dp"
                             android:paddingHorizontal="16dp"
-                            android:text="车机、手机与音频模式"
+                            android:text="@string/phone_compat_profiles"
                             android:textAllCaps="false"
                             android:textColor="@color/phone_accent"
                             android:visibility="gone" />

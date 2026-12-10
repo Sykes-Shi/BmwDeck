@@ -36,6 +36,20 @@ internal enum class DashboardMusicApp(val button: Int, val label: String, privat
 /** Size against the card, since the dashboard divider can move without a configuration change. */
 internal fun bindMusicAppLayout(panel: View) {
     val density = panel.resources.displayMetrics.density
+    val cover = panel.findViewById<View>(R.id.dashCoverFrame)
+    val title = panel.findViewById<TextView>(R.id.dashMediaTitle)
+    val artist = panel.findViewById<TextView>(R.id.dashMediaArtist)
+    panel.addOnLayoutChangeListener { card, _, _, _, _, _, _, _, _ ->
+        val side = minOf((card.width * 0.26f).toInt(), (card.height * 0.19f).toInt(), (84 * density).toInt())
+        if (side > 0 && side != cover.layoutParams.width) {
+            cover.layoutParams = cover.layoutParams.apply { width = side; height = side }
+        }
+        val titleLines = if (card.width < 220 * density && card.height < 320 * density) 1 else 2
+        if (title.maxLines != titleLines) {
+            title.maxLines = titleLines
+            artist.maxLines = titleLines
+        }
+    }
     val trigger = panel.findViewById<TextView>(R.id.dashMusicApps)
     panel.findViewById<View>(R.id.dashMusicHeader).addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
         val caption = if (right - left >= 192 * density) "音乐应用" else ""

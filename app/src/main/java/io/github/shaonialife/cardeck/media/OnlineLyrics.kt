@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Network
 import android.os.SystemClock
+import io.github.shaonialife.cardeck.BuildConfig
 import io.github.shaonialife.cardeck.SessionController
 import io.github.shaonialife.cardeck.launcher.VirtualLauncher
 import io.github.shaonialife.cardeck.net.ProjectionInternet
@@ -38,13 +39,16 @@ object OnlineLyrics {
     private val simplify by lazy { runCatching { android.icu.text.Transliterator.getInstance("Traditional-Simplified") }.getOrNull() }
     private var nextRequestAt = 0L
 
+    private fun trialDefault(ctx: Context) =
+        BuildConfig.COMPAT_EDITION || ctx.packageName == "io.github.shaonialife.cardeck.bmwprobe"
+
     fun isEnabled(ctx: Context): Boolean =
         ctx.getSharedPreferences("online_lyrics", Context.MODE_PRIVATE)
-            .getBoolean("enabled", true)
+            .getBoolean("enabled", trialDefault(ctx))
 
     fun isDirectRetryEnabled(ctx: Context): Boolean =
         ctx.getSharedPreferences("online_lyrics", Context.MODE_PRIVATE)
-            .getBoolean("direct_catalogue_retry", true)
+            .getBoolean("direct_catalogue_retry", trialDefault(ctx))
 
     fun setDirectRetryEnabled(ctx: Context, enabled: Boolean) {
         val stale = synchronized(this) {

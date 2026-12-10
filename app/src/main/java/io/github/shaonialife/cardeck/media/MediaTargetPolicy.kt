@@ -8,6 +8,10 @@ internal object MediaTargetPolicy {
         val hasMetadata: Boolean,
     )
 
+    /** A selected source may be idle, even when a different app has an active session. */
+    fun <T> forSource(pkg: String?, primary: T?, byPackage: (String) -> T?): T? =
+        if (pkg == null) primary else byPackage(pkg)
+
     fun pickIndex(candidates: List<Candidate>, targetPackage: String? = null): Int? {
         val matches = candidates.indices.filter { targetPackage == null || candidates[it].packageName == targetPackage }
         return matches.firstOrNull { candidates[it].playing }

@@ -12,7 +12,6 @@ import io.github.shaonialife.cardeck.transport.Iap2LinkChannel
 import io.github.shaonialife.cardeck.transport.StreamDuplexStream
 import java.io.IOException
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 手机侧（iPhone 角色）的 iAP2 蓝牙 RFCOMM 监听。
@@ -44,23 +43,29 @@ class Iap2BluetoothServer(
         private const val SESSION_TIMEOUT_MILLIS = 60_000L
     }
 
-    private var serverSocket: AtomicReference<BluetoothServerSocket?> = AtomicReference(null)
+    private val listeners = BluetoothListenerOwner<BluetoothServerSocket>()
+    private val channelLock = Any()
 
     @Volatile
     private var activeChannel: Iap2LinkChannel? = null
     internal val hasControlChannel: Boolean get() = activeChannel != null
 
-    @Volatile
-    private var running = false
-
-    val isRunning: Boolean get() = running
+    val isRunning: Boolean get() = listeners.isRunning
 
     fun hasPermission(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
             PackageManager.PERMISSION_GRANTED
 
-    fun start(): Boolean {
-        if (running) return true
+    @Synchronized
+    internal fun start(
+        diagnostics: K90ProMaxG01Id7Diagnostics? = null,
+        universal: UniversalBluetoothRun? = null,
+    ): Boolean {
+        return startListening(diagnostics, universal).also { diagnostics?.listenerResult(it) }
+    }
+
+    private fun startListening(diagnostics: K90ProMaxG01Id7Diagnostics?, universal: UniversalBluetoothRun?): Boolean {
+        if (listeners.isActive) return true
         if (!hasPermission()) {
             log("BT: 缺少 BLUETOOTH_CONNECT 权限")
             return false
@@ -75,97 +80,154 @@ class Iap2BluetoothServer(
             log("BT: 蓝牙不可用或未开启")
             return false
         }
+        // Freeze both the selected peer and the opt-in for this start. Later setting changes
+        // apply to the next start; a target change still invalidates any pending recovery.
+        val targetAddress = targetProvider()?.address
+        if (universal != null && !universal.matches(targetAddress)) return false
+        val recoveryEnabled = universal != null || XiaomiBluetoothProfileCompat.enabled(context, targetAddress)
+        val openListener = { adapter.listenUsingRfcommWithServiceRecord(SDP_NAME, IPHONE_IAP2_UUID) }
         return try {
-            serverSocket.set(
-                adapter.listenUsingRfcommWithServiceRecord(SDP_NAME, IPHONE_IAP2_UUID),
-            )
-            running = true
-            log("BT: 监听 $SDP_NAME，等待接收端回连…")
-            Thread(::acceptLoop, "iap2-bt-accept").apply {
+            val run = listeners.start(targetAddress, recoveryEnabled, openListener) ?: return false
+            log("BT: 监听 $SDP_NAME，等待接收端回连… run=${run.id} recoverOnce=$recoveryEnabled")
+            Thread({ acceptLoop(run, openListener, diagnostics, universal) }, "iap2-bt-accept").apply {
                 isDaemon = true
                 start()
             }
             true
         } catch (error: IOException) {
-            log("BT: 监听失败 - ${error.message}")
+            log("BT: 监听失败 phase=listen ${error.javaClass.simpleName} - ${error.message}")
             false
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun acceptLoop() {
-        while (running) {
-            val socket: BluetoothSocket =
-                try {
-                    serverSocket.get()?.accept() ?: break
-                } catch (error: IOException) {
-                    if (running) log("BT: accept 失败 - ${error.message}")
+    private fun acceptLoop(
+        run: BluetoothListenerOwner.Run<BluetoothServerSocket>,
+        openListener: () -> BluetoothServerSocket,
+        diagnostics: K90ProMaxG01Id7Diagnostics?,
+        universal: UniversalBluetoothRun?,
+    ) {
+        try {
+            while (listeners.isCurrent(run)) {
+                val socket: BluetoothSocket =
+                    try {
+                        listeners.socket(run)?.accept() ?: break
+                    } catch (error: IOException) {
+                        if (!listeners.isCurrent(run)) break
+                        log("BT: accept 失败 run=${run.id} phase=accept ${error.javaClass.simpleName} - ${error.message}")
+                        val recovered = try {
+                            listeners.recover(run, {
+                                targetProvider()?.address?.takeIf { universal == null || universal.matches(it) }
+                            }, openListener)
+                        } catch (reopenError: IOException) {
+                            log("BT: 监听恢复失败 run=${run.id} phase=listen ${reopenError.javaClass.simpleName} - ${reopenError.message}")
+                            break
+                        }
+                        log("BT: 监听恢复 run=${run.id} result=$recovered limit=1")
+                        if (recovered == BluetoothListenerOwner.Recovery.REOPENED) continue
+                        break
+                    }
+                if (!listeners.isCurrent(run)) {
+                    runCatching { socket.close() }
                     break
                 }
-            val peerName =
-                try {
-                    socket.remoteDevice?.name
-                } catch (_: SecurityException) {
-                    null
-                } ?: "unknown"
-            // 指定了目标车机时拒绝其它设备的连入（用户配对了多台车机：非目标车机
-            // 的控制器也会周期回连，放行会抢占/误建会话）。地址比对，大小写不敏感。
-            val target = targetProvider()
-            val peerAddress =
-                try {
-                    socket.remoteDevice?.address
-                } catch (_: SecurityException) {
-                    null
+                val peerName =
+                    try {
+                        socket.remoteDevice?.name
+                    } catch (_: SecurityException) {
+                        null
+                    } ?: "unknown"
+                // 指定了目标车机时拒绝其它设备的连入（用户配对了多台车机：非目标车机
+                // 的控制器也会周期回连，放行会抢占/误建会话）。地址比对，大小写不敏感。
+                val target = targetProvider()
+                val peerAddress =
+                    try {
+                        socket.remoteDevice?.address
+                    } catch (_: SecurityException) {
+                        null
+                    }
+                if (target != null && !TargetDevicePrefs.matches(target, peerAddress)) {
+                    log(
+                        "BT: 忽略非目标设备连入 name=$peerName addr=${peerAddress ?: "?"}" +
+                            "（当前目标：「${target.name}」）",
+                    )
+                    runCatching { socket.close() }
+                    continue
                 }
-            if (target != null && !TargetDevicePrefs.matches(target, peerAddress)) {
-                log(
-                    "BT: 忽略非目标设备连入 name=$peerName addr=${peerAddress ?: "?"}" +
-                        "（当前目标：「${target.name}」）",
-                )
-                runCatching { socket.close() }
-                continue
+                // Claim synchronously: a completed outbound connect must not publish an overlapping handshake.
+                if (universal != null && !universal.claim(peerAddress, socket)) {
+                    runCatching { socket.close() }
+                    continue
+                }
+                diagnostics?.inboundAccepted(target?.address, peerAddress)
+                log("BT: 接收端已连入 name=$peerName，开始 iAP2 发送端会话")
+                Thread({
+                    try {
+                        if (listeners.isCurrent(run)) runSession(socket, run, universal)
+                    } catch (error: IOException) {
+                        if (listeners.isCurrent(run)) log("SESSION 失败: ${error.message}")
+                    } finally {
+                        universal?.release(socket)
+                        runCatching { socket.close() }
+                    }
+                }, "iap2-bt-session").apply {
+                    isDaemon = true
+                    start()
+                }
             }
-            log("BT: 接收端已连入 name=$peerName，开始 iAP2 发送端会话")
-            Thread({ runSession(socket) }, "iap2-bt-session").apply {
-                isDaemon = true
-                start()
-            }
+        } finally {
+            listeners.finish(run)
         }
     }
 
-    private fun runSession(socket: BluetoothSocket) {
+    private fun runSession(
+        socket: BluetoothSocket,
+        run: BluetoothListenerOwner.Run<BluetoothServerSocket>,
+        universal: UniversalBluetoothRun?,
+    ) {
         val stream =
             StreamDuplexStream(socket.inputStream, socket.outputStream) {
                 runCatching { socket.close() }
             }
         val channel = Iap2LinkChannel(stream, name = "iap2-bt") { line -> log(line) }
-        activeChannel = channel
-        BtSessionGate.inboundActive = true
         try {
+            synchronized(channelLock) {
+                if (!listeners.isCurrent(run) || (universal != null && !universal.owns(socket))) return
+                activeChannel = channel
+                BtSessionGate.inboundActive = true
+            }
             val peerAddress = runCatching { socket.remoteDevice.address }.getOrNull()
-            channel.runSenderSession(context, SESSION_TIMEOUT_MILLIS, log, onEndpoint, onWifiCredentials, onEndpointUpdate, peerAddress)
-        } catch (error: IOException) {
-            log("SESSION 失败: ${error.message}")
+            channel.runSenderSession(context, SESSION_TIMEOUT_MILLIS, log, onEndpoint, onWifiCredentials, onEndpointUpdate, peerAddress) {
+                universal == null || (universal.owns(socket) && activeChannel === channel)
+            }
         } finally {
-            activeChannel = null
-            BtSessionGate.inboundActive = false
+            synchronized(channelLock) {
+                if (activeChannel === channel) {
+                    activeChannel = null
+                    BtSessionGate.inboundActive = false
+                }
+            }
             channel.close()
-            log("SESSION 结束，等待接收端重连（BT 监听仍在运行）")
+            log("SESSION 结束（BT 监听运行中=$isRunning）")
         }
     }
 
     /** 主动结束当前 BT 控制会话（不影响监听）。用于 AirPlay 配对前复现控制通道退役状态。 */
     fun detachCurrentSession() {
-        activeChannel?.let { channel ->
-            activeChannel = null
+        val detached = synchronized(channelLock) {
+            activeChannel.also {
+                activeChannel = null
+                BtSessionGate.inboundActive = false
+            }
+        }
+        detached?.let { channel ->
             channel.close()
             log("BT: 已主动断开当前控制会话（模拟 tunnel handoff 后的退役）")
         }
     }
 
     fun stop() {
-        running = false
-        serverSocket.getAndSet(null)?.let { runCatching { it.close() } }
+        listeners.stop()
         log("BT: 监听已停止")
     }
 }

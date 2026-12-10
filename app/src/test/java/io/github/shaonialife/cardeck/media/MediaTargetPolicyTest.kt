@@ -5,6 +5,13 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class MediaTargetPolicyTest {
+    @Test fun cardAndLyricsFollowTheSameSelectedSource() {
+        val sessions = mapOf("other" to "active", "chosen" to "paused")
+        assertEquals("active", MediaTargetPolicy.forSource(null, "active", sessions::get))
+        assertEquals("paused", MediaTargetPolicy.forSource("chosen", "active", sessions::get))
+        assertEquals(null, MediaTargetPolicy.forSource("missing", "active", sessions::get))
+    }
+
     private fun candidate(pkg: String, playing: Boolean = false, metadata: Boolean = true) =
         MediaTargetPolicy.Candidate(pkg, playing, metadata)
 

@@ -98,6 +98,13 @@ class VideoSender(
 
     val hasSentPicture: Boolean get() = isRunning && framesSent > 0
 
+    /** 试播之前确认已有连续视频输出，且数据写入没有中断。 */
+    internal fun canStartId6AudioTrial(): Boolean {
+        val lastFrameAt = transportLastFrameAtNanos
+        return isRunning && framesSent >= 60L && transportWriteFailures == 0L &&
+            lastFrameAt != 0L && System.nanoTime() - lastFrameAt <= 1_000_000_000L
+    }
+
     /** 仅时钟与数字字段；即使数据写入仍阻塞，控制连接收尾也可读取在途耗时。 */
     internal fun transportDiagnosticLine(): String {
         val now = System.nanoTime()
@@ -139,14 +146,15 @@ class VideoSender(
     fun openDataPort(): Boolean {
         val existing = socket
         if (existing != null && !existing.isClosed) return true
+        val client = Socket()
         return try {
-            val client = Socket()
             client.connect(InetSocketAddress(host, dataPort), 5_000)
             client.tcpNoDelay = true
             socket = client
             log("VIDEO: 数据端口已连通 $host:$dataPort（等 RECORD 后启动编码器）")
             true
         } catch (error: Exception) {
+            runCatching { client.close() }
             log("VIDEO: 数据端口连接失败 - ${error.message}")
             false
         }

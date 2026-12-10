@@ -21,4 +21,18 @@ class DesktopMapSelectionTest {
         assertEquals(setOf(music), selectedDesktopComponents(installed, setOf(oldMap, phone, music)))
         assertEquals(emptySet<String>(), selectedDesktopComponents(installed, null))
     }
+
+    @Test fun choosingAmapMigratesMapIconsAndKeepsExplicitlyEmptyDesktopsEmpty() {
+        val pkg = oldMap.substringBefore('/')
+        val available = setOf(car, phone, oldMap, music)
+        assertEquals(setOf(oldMap), selectedDesktopComponents(available, null, pkg))
+        assertEquals(setOf(oldMap, music), selectedDesktopComponents(available, setOf(car, phone, music), pkg))
+        assertEquals(emptySet<String>(), selectedDesktopComponents(available, emptySet(), pkg))
+    }
+
+    @Test fun missingSelectedMapNeverStartsAnotherInstalledProvider() {
+        val available = setOf(car, phone, music)
+        assertEquals(emptySet<String>(), selectedDesktopComponents(available, null, "other.navigation"))
+        assertEquals(setOf(music), selectedDesktopComponents(available, setOf(car, music), "other.navigation"))
+    }
 }

@@ -13,16 +13,48 @@ internal class AudioRtpCursor(private val samplesPerPacket: Long) {
         private set
 
     internal data class SyncPosition(val timestamp: Long, val epoch: Long?, val segment: Long)
+    internal data class PacketPosition(
+        val sequence: Int,
+        val timestamp: Long,
+        val nonce: Long,
+        val marker: Boolean,
+        val missingSamples: Long,
+    )
+
     private var segment = 0L
+    private var lastPacketAtNanos: Long? = null
 
     @Synchronized fun syncPosition() = SyncPosition(timestamp, lastEpoch, segment)
 
-    @Synchronized fun advance(epoch: Long, missingSamples: Long = 0) {
-        if (missingSamples > 0 || epoch != (lastEpoch ?: 0L)) segment++
+    @Synchronized
+    fun advance(epoch: Long, missingSamples: Long = 0L, restarted: Boolean = false) {
+        if (restarted || missingSamples > 0 || epoch != (lastEpoch ?: 0L)) segment++
         sequence = (sequence + 1) and 0xFFFF
         timestamp += samplesPerPacket + missingSamples
         nonce++
         lastEpoch = epoch
+    }
+
+    /** Reserve before encryption and send, including when a UDP write later fails. */
+    @Synchronized
+    fun reserve(
+        epoch: Long,
+        atNanos: Long,
+        sampleRate: Int,
+        wakeGap: Long = 0L,
+        restarted: Boolean = false,
+    ): PacketPosition {
+        val previous = lastPacketAtNanos
+        val restartGap = if (restarted && previous != null) {
+            val elapsedMs = (atNanos - previous).coerceAtLeast(0L) / 1_000_000L
+            (elapsedMs * sampleRate / 1_000L - samplesPerPacket).coerceAtLeast(0L)
+        } else 0L
+        val missingSamples = maxOf(wakeGap, restartGap)
+        val marker = restarted || missingSamples > 0 || epoch != lastEpoch
+        val packet = PacketPosition(sequence, timestamp + missingSamples, nonce, marker, missingSamples)
+        advance(epoch, missingSamples, restarted)
+        lastPacketAtNanos = atNanos
+        return packet
     }
 }
 

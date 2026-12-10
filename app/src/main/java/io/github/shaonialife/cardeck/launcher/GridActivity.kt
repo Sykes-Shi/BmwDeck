@@ -40,6 +40,7 @@ import io.github.shaonialife.cardeck.util.Bg
 class GridActivity : CarAppearanceActivity() {
     private val musicAppConfirm = MusicAppConfirmRelease()
     private val controllerFocus = CarControllerFocus { view, focused ->
+        if (view.id == R.id.dashMapController) VirtualLauncher.markMapCardFocus(focused)
         if (view.id == R.id.dashMusicApps) {
             if (focused) musicAppConfirm.focus(android.os.SystemClock.uptimeMillis(), VirtualLauncher.presentationRevision())
             else musicAppConfirm.blur()
@@ -295,7 +296,7 @@ class GridActivity : CarAppearanceActivity() {
      */
     private fun renderMediaCard() {
         val panel = dashboardView ?: return
-        val now = MediaSessionsState.nowPlaying
+        val now = MusicSources.snapshot(this)
         dashboardMediaSnapshot = now
         if (mediaVisible && VirtualLauncher.dashboardMode && display?.displayId == VirtualLauncher.gridDisplayId &&
             now?.playing == true && !now.pkg.isNullOrBlank()) {
@@ -313,10 +314,9 @@ class GridActivity : CarAppearanceActivity() {
             tickHandler.removeCallbacks(mediaTick)
             tickHandler.postDelayed(mediaTick, now?.nextMediaTickDelayMs(elapsed) ?: MediaSessionsState.PROGRESS_TICK_MS)
         }
-        val lyricText = if (MediaSessionsState.accessGranted) now?.lyricTextAt(elapsed, 1) else null
-        panel.findViewById<TextView>(R.id.dashMediaLyrics).apply {
-            text = lyricText.orEmpty()
-            visibility = if (lyricText == null) View.GONE else View.VISIBLE
+        panel.findViewById<DashboardLyricsView>(R.id.dashMediaLyrics).apply {
+            val excerpt = if (MediaSessionsState.accessGranted) now?.lyricTextAt(elapsed, maxLines) else null
+            showExcerpt(excerpt, carPalette.mediaSecondary)
         }
         panel.findViewById<TextView>(R.id.dashMediaLyricsSource).apply {
             text = when {
@@ -418,8 +418,11 @@ class GridActivity : CarAppearanceActivity() {
     }
 
     private fun refreshNavigationActions(panel: View) {
-        val installed = VirtualLauncher.defaultMapComponent(this) != null
-        panel.findViewById<View>(R.id.dashNavigationActions).visibility = if (installed) View.VISIBLE else View.GONE
+        val component = VirtualLauncher.defaultMapComponent(this)
+        val installed = component != null
+        (panel.parent as? View)?.findViewById<View>(R.id.dashMapController)?.visibility =
+            if (installed && VirtualLauncher.mapDisplayId > 0) View.VISIBLE else View.GONE
+        panel.findViewById<View>(R.id.dashNavigationActions).visibility = if (component?.packageName == BaiduCruise.PACKAGE) View.VISIBLE else View.GONE
         (panel.parent as? View)?.findViewById<View>(R.id.dashMapUnavailable)?.visibility =
             if (installed) View.GONE else View.VISIBLE
     }
@@ -437,6 +440,7 @@ class GridActivity : CarAppearanceActivity() {
         val pager = findViewById<ViewPager2>(R.id.gridPager)
         if (dashboard && pager.currentItem != 0) pager.setCurrentItem(0, false)
         if (!dashboard && pager.currentItem == 0) pager.setCurrentItem(1, false)
+        if (dashboard && mediaVisible) pager.postInvalidateOnAnimation()
     }
 
     private fun sendMediaCommand(command: TargetedMediaControls.Command) {
@@ -457,6 +461,8 @@ class GridActivity : CarAppearanceActivity() {
         }
     }
 
+    private var sourceDialog: android.app.AlertDialog? = null
+
     private fun showMusicApps(panel: View) {
         if (dashboardView !== panel || !VirtualLauncher.dashboardMode) return
         val trigger = panel.findViewById<View>(R.id.dashMusicApps)
@@ -471,12 +477,25 @@ class GridActivity : CarAppearanceActivity() {
         panel.findViewById<View>(R.id.dashMusicContent).visibility = View.INVISIBLE
         picker.visibility = View.VISIBLE
         var launching = false
+        val more = panel.findViewById<View>(R.id.dashMoreMusicApps)
+        more.setOnClickListener {
+            if (launching || sourceDialog?.isShowing == true) return@setOnClickListener
+            val whenOpened = musicChoiceRevision
+            fun current() = ownsGridAction(grid, map) && VirtualLauncher.dashboardMode &&
+                dashboardView === panel && musicChoiceRevision == whenOpened && picker.isShown
+            sourceDialog = MusicSources.choose(this, panel, ::current) {
+                closeMusicApps(restoreFocus = rotary)
+                renderMediaCard()
+            }
+        }
         val buttons = DashboardMusicApp.entries.map { app ->
             val button = panel.findViewById<TextView>(app.button)
             val target = app.launcher(this)
             app.show(button, target, carPalette)
             button.setOnClickListener {
                 if (target == null || launching || !ownsGridAction(grid, map) || !VirtualLauncher.dashboardMode) return@setOnClickListener
+                MusicSources.save(this, target.packageName)
+                renderMediaCard()
                 launching = true
                 button.text = "${app.label}\n正在打开…"
                 val attempt = ++musicChoiceRevision
@@ -497,12 +516,14 @@ class GridActivity : CarAppearanceActivity() {
         }
         if (rotary) picker.post {
             if (musicChoiceRevision == revision && picker.isShown) {
-                controllerFocus.select(buttons.firstOrNull { it.isEnabled } ?: panel.findViewById(R.id.dashCloseMusicApps))
+                controllerFocus.select(buttons.firstOrNull { it.isEnabled } ?: more)
             }
         }
     }
 
     private fun closeMusicApps(restoreFocus: Boolean = false): Boolean {
+        sourceDialog?.dismiss()
+        sourceDialog = null
         val panel = dashboardView ?: return false
         val picker = panel.findViewById<View>(R.id.dashMusicPicker)
         if (picker.visibility != View.VISIBLE) return false
@@ -521,7 +542,7 @@ class GridActivity : CarAppearanceActivity() {
         val navigation = VirtualLauncher.navigationRevision()
         Bg.run("dashboard-player") {
             if (!ownsGridAction(ownerGrid, ownerMap)) return@run
-            val target = packageName ?: NetEaseCarEdition.launcher(this@GridActivity)?.packageName ?: NetEaseCarEdition.MOBILE
+            val target = MusicSources.preferred(this@GridActivity) ?: packageName ?: NetEaseCarEdition.launcher(this@GridActivity)?.packageName ?: NetEaseCarEdition.MOBILE
             val ok = if (target in io.github.shaonialife.cardeck.media.CarVideoSources.labels) {
                 packageManager.getLaunchIntentForPackage(target)?.component?.let { app ->
                     ownsGridAction(ownerGrid, ownerMap) && VirtualLauncher.launchApp(app, generation, navigation)
@@ -543,8 +564,8 @@ class GridActivity : CarAppearanceActivity() {
         fun live() = ownsGridAction(grid, map) && VirtualLauncher.isCurrentSession(session) &&
             VirtualLauncher.navigationRevision() == navigation
         if (!live() || !VirtualLauncher.dashboardMode || display?.displayId != grid) return
-        if (VirtualLauncher.defaultMapComponent(this) == null) {
-            showDashboardFeedback("请在运行 BmwDeck 的手机上安装或启用百度地图汽车版")
+        if (VirtualLauncher.defaultMapComponent(this)?.packageName != BaiduCruise.PACKAGE) {
+            showDashboardFeedback("百度地图汽车版可直接回家或去公司")
             return
         }
         if (!VirtualLauncher.submitDashboardCommute(place, ::live)) showDashboardFeedback("请在车机显示 BmwDeck 首页时重试")
@@ -582,7 +603,10 @@ class GridActivity : CarAppearanceActivity() {
             findViewById<ViewPager2>(R.id.gridPager).post {
                 computeCellMetrics()
                 iconSizePx = iconSizePx.coerceAtLeast(48)
-                if (cellWidthPx > 0) reload()
+                if (cellWidthPx > 0) {
+                    reload()
+                    pager?.adapter?.let { if (it.itemCount > 1) it.notifyItemRangeChanged(1, it.itemCount - 1) }
+                }
             }
         }
 
@@ -736,9 +760,9 @@ class GridActivity : CarAppearanceActivity() {
     override fun onStart() {
         super.onStart()
         mediaVisible = true
+        MusicSources.validate(this)
         MediaSessionsState.addListener(mediaStateListener)
-        tickHandler.removeCallbacks(mediaTick)
-        tickHandler.post(mediaTick)
+        renderMediaCard()
     }
 
     override fun onPause() {
@@ -818,12 +842,12 @@ class GridActivity : CarAppearanceActivity() {
             awaitingApps = false
             if (apps == null || isFinishing || isDestroyed || !mediaVisible || display?.displayId != VirtualLauncher.gridDisplayId) return@loadApps
             if (grid == VirtualLauncher.gridDisplayId && VirtualLauncher.isCurrentSession(session)) {
-                showAppPages(apps, updateGridOnly = true)
+                showAppPages(apps)
             } else reload()
         }
     }
 
-    private fun showAppPages(apps: List<VirtualLauncher.AppEntry>, updateGridOnly: Boolean = false) {
+    private fun showAppPages(apps: List<VirtualLauncher.AppEntry>) {
         if (appsCache !== apps) {
             VirtualLauncher.replaceIconCache(apps.associate { it.component to it.icon })
             appsCache = apps
@@ -836,23 +860,21 @@ class GridActivity : CarAppearanceActivity() {
                 apps.filter { it.component.flattenToString() in selected }.forEach { add(Cell.App(it)) }
             }
         // 第 0 页 = 仪表盘，其后为桌面网格页：左右滑动即互相切换
-        val oldCount = pages.size
+        val previous = pages
+        val oldCount = previous.size
         pages = listOf(listOf<Cell>(Cell.Dashboard)) + cells.chunked(COLUMNS * rows)
 
         val current = pager?.currentItem ?: 0
         pager?.adapter?.let { adapter ->
-            if (updateGridOnly && oldCount > 0) {
-                // The scan completes while the user may be touching the dashboard or moving its rotary cursor.
-                // Only app pages (1 onwards) depend on the catalog.
-                val shared = minOf(oldCount, pages.size)
-                if (shared > 1) adapter.notifyItemRangeChanged(1, shared - 1)
-                if (pages.size > oldCount) adapter.notifyItemRangeInserted(oldCount, pages.size - oldCount)
-                if (pages.size < oldCount) adapter.notifyItemRangeRemoved(pages.size, oldCount - pages.size)
-            } else {
-                adapter.notifyDataSetChanged()
+            // Page zero owns the live music card. A return from another app or a catalog
+            // refresh can update the app pages without detaching and rebuilding that card.
+            for (i in 1 until minOf(oldCount, pages.size)) {
+                if (previous[i] != pages[i]) adapter.notifyItemChanged(i)
             }
+            if (pages.size > oldCount) adapter.notifyItemRangeInserted(oldCount, pages.size - oldCount)
+            if (pages.size < oldCount) adapter.notifyItemRangeRemoved(pages.size, oldCount - pages.size)
         }
-        rebuildDots()
+        if (oldCount != pages.size) rebuildDots()
         // 位置与仪表盘模式对账（home 键循环/应用启动会改 dashboardMode）：
         // 仅纠偏方向，不把停在桌面第 N 页的用户拽回第 1 页
         if (VirtualLauncher.dashboardMode && current != 0) pager?.setCurrentItem(0, false)
@@ -909,15 +931,6 @@ class GridActivity : CarAppearanceActivity() {
     ) : RecyclerView.ViewHolder(container) {
         init {
             bindMusicAppLayout(panel)
-            val cover = panel.findViewById<View>(R.id.dashCoverFrame)
-            val row = cover.parent as View
-            row.addOnLayoutChangeListener { header, _, _, _, _, _, _, _, _ ->
-                // The map handle resizes this card inside an otherwise unchanged display.
-                val side = minOf((header.width * 0.32f).toInt(), (96 * resources.displayMetrics.density).toInt())
-                if (side > 0 && side != cover.layoutParams.width) {
-                    cover.layoutParams = cover.layoutParams.apply { width = side; height = side }
-                }
-            }
         }
 
         private var handle: DashSplitHandle? = null
@@ -925,6 +938,16 @@ class GridActivity : CarAppearanceActivity() {
         fun bind() {
             if (dashboardView !== panel) closeMusicApps()
             dashboardView = panel
+            itemView.findViewById<View>(R.id.dashMapController).apply {
+                setOnClickListener {
+                    val owner = VirtualLauncher.sessionGeneration()
+                    val grid = display?.displayId ?: -1
+                    VirtualLauncher.startSurfacePointer(PointerSurface.MAP) {
+                        VirtualLauncher.isCurrentSession(owner) && grid > 0 && grid == VirtualLauncher.gridDisplayId &&
+                            !isFinishing && !isDestroyed && pager?.currentItem == 0
+                    }
+                }
+            }
             refreshNavigationActions(panel)
             carPalette.media(itemView)
             dashboardBackdrop?.clear()
@@ -1040,6 +1063,8 @@ class GridActivity : CarAppearanceActivity() {
                     bottomMargin = margin
                 }
             }
+            itemView.findViewById<View>(R.id.dashMapController).layoutParams = android.widget.FrameLayout.LayoutParams(
+                itemView.findViewById<View>(R.id.dashMapUnavailable).layoutParams as android.widget.FrameLayout.LayoutParams)
             handle?.let { h ->
                 (h.layoutParams as? android.widget.FrameLayout.LayoutParams)?.let { lp ->
                     if (portrait) {

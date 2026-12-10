@@ -1,5 +1,6 @@
 package io.github.shaonialife.cardeck.input
 
+import io.github.shaonialife.cardeck.render.ProjectionArea
 import android.content.Context
 import io.github.shaonialife.cardeck.input.TouchReports.Contact
 import io.github.shaonialife.cardeck.launcher.CardGesture
@@ -84,21 +85,30 @@ object TouchRouter {
     @Volatile
     private var coordScaleY = 1f
 
+    @Volatile private var safeAreaMapper: SafeAreaTouchMapper? = null
+
     /** 会话建立时设置：视图（车机通告 display）尺寸 → 流（编码/虚拟屏）尺寸。 */
     fun setCoordinateScale(
         viewW: Int,
         viewH: Int,
         streamW: Int,
         streamH: Int,
+        viewport: ProjectionArea? = null,
     ) {
         coordScaleX = if (viewW > 0) streamW.toFloat() / viewW else 1f
         coordScaleY = if (viewH > 0) streamH.toFloat() / viewH else 1f
+        safeAreaMapper = viewport?.let { SafeAreaTouchMapper(it, viewW, viewH, streamW, streamH) }
     }
 
     fun onContact(
         context: Context,
-        report: Contact,
+        rawReport: Contact,
     ) {
+        val mapper = safeAreaMapper
+        val report = if (mapper == null) rawReport else {
+            val (x, y) = mapper.map(rawReport) ?: return
+            rawReport.copy(xPixels = x, yPixels = y)
+        }
         val owner = contactOwner.slot
         if (report.down && owner != null && report.slot != owner) {
             if (pressedRailToggle != null) {
@@ -116,8 +126,8 @@ object TouchRouter {
             discardUntilUp = contact.down
             return
         }
-        val px = (contact.xPixels * coordScaleX).toInt().coerceAtLeast(0)
-        val py = (contact.yPixels * coordScaleY).toInt().coerceAtLeast(0)
+        val px = if (mapper != null) contact.xPixels else (contact.xPixels * coordScaleX).toInt().coerceAtLeast(0)
+        val py = if (mapper != null) contact.yPixels else (contact.yPixels * coordScaleY).toInt().coerceAtLeast(0)
         val rail = VirtualLauncher.appRailFrame
         val rightRail = rail?.rightDock == true
         if (pressed && (rightRail != pressedRightRail || pressedRailFrame != rail)) {
@@ -438,6 +448,7 @@ object TouchRouter {
         overlayPressed = false
         coordScaleX = 1f
         coordScaleY = 1f
+        safeAreaMapper = null
     }
 
     // ---- 仪表盘地图 tile「快速点按 → 全屏地图」检测 ----

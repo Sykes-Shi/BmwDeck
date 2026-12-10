@@ -4,6 +4,69 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.nio.ByteBuffer
 
+internal class AacInputTimeout : IOException("aac_input_timeout")
+
+/** Bound codec restarts within an interruption, using actual packet progress to authorize a new retry. */
+internal class AacTimeoutRecovery {
+    private var restarts = 0
+    private var stableSinceNanos = 0L
+    private var lastPacketNanos: Long? = null
+    private var stablePackets = 0
+
+    fun notePacketSent(sentAtNanos: Long): Boolean {
+        if (restarts == 0) return false
+        val previous = lastPacketNanos
+        if (previous == null || sentAtNanos <= previous || sentAtNanos - previous > MAX_PACKET_GAP_NANOS) {
+            stableSinceNanos = sentAtNanos
+            stablePackets = 0
+        }
+        lastPacketNanos = sentAtNanos
+        if (stablePackets < MIN_STABLE_PACKETS) stablePackets++
+        if (!hasPacketProgress(MIN_STABLE_NANOS, MIN_STABLE_PACKETS)) return false
+        restarts = 0
+        clearPacketProgress()
+        return true
+    }
+
+    private fun hasPacketProgress(minimumNanos: Long, minimumPackets: Int): Boolean {
+        val last = lastPacketNanos ?: return false
+        return stablePackets >= minimumPackets && last - stableSinceNanos >= minimumNanos
+    }
+
+    fun clearPacketProgress() {
+        lastPacketNanos = null
+        stablePackets = 0
+    }
+
+    fun <T> encode(
+        isCurrent: () -> Boolean,
+        restart: () -> Boolean,
+        onSupplemental: () -> Unit = {},
+        encodeFrame: () -> T,
+    ): T {
+        try {
+            return encodeFrame()
+        } catch (timeout: AacInputTimeout) {
+            if (!isCurrent()) throw timeout
+            val supplemental = restarts == 1 && hasPacketProgress(SUPPLEMENTAL_NANOS, SUPPLEMENTAL_PACKETS)
+            if (restarts != 0 && !supplemental) throw timeout
+            restarts++
+            clearPacketProgress()
+            if (supplemental) onSupplemental()
+            if (!restart() || !isCurrent()) throw timeout
+            return encodeFrame()
+        }
+    }
+
+    private companion object {
+        const val MIN_STABLE_NANOS = 15_000_000_000L
+        const val MIN_STABLE_PACKETS = 300
+        const val SUPPLEMENTAL_NANOS = 5_000_000_000L
+        const val SUPPLEMENTAL_PACKETS = 200
+        const val MAX_PACKET_GAP_NANOS = 1_000_000_000L
+    }
+}
+
 /** 只抽出同步 codec 的输入边界，让背压、超时和整帧提交能用真实字节缓冲测试。 */
 internal interface AacInputPort {
     fun dequeueInput(timeoutUs: Long): Int
@@ -39,11 +102,11 @@ internal object AacInputQueue {
         repeat(MAX_ATTEMPTS) {
             if (isInterrupted()) throw InterruptedIOException("aac_input_interrupted")
             val remainingNanos = deadlineNanos - clockNanos()
-            if (remainingNanos <= 0) throw IOException("aac_input_timeout")
+            if (remainingNanos <= 0) throw AacInputTimeout()
             val waitUs = minOf(DEQUEUE_TIMEOUT_US, remainingNanos / 1_000L)
             val index = port.dequeueInput(waitUs)
             if (isInterrupted()) throw InterruptedIOException("aac_input_interrupted")
-            if (deadlineNanos - clockNanos() <= 0) throw IOException("aac_input_timeout")
+            if (deadlineNanos - clockNanos() <= 0) throw AacInputTimeout()
             if (index >= 0) {
                 val buffer = port.inputBuffer(index) ?: throw IOException("aac_input_buffer_missing")
                 if (buffer.isReadOnly || buffer.capacity() < size) {
@@ -57,6 +120,6 @@ internal object AacInputQueue {
             if (index != TRY_AGAIN_LATER) throw IOException("aac_unexpected_input_status")
             port.drainOutput(deadlineNanos)
         }
-        throw IOException("aac_input_timeout")
+        throw AacInputTimeout()
     }
 }

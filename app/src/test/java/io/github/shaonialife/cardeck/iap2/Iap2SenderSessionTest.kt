@@ -49,6 +49,31 @@ class Iap2SenderSessionTest {
     }
 
     @Test
+    fun mgu24AcceptsDelayedStartSessionDespiteOmittedCapabilities() {
+        val result = runBmwScenario(
+            BmwResponse.START_AFTER_AVAILABILITY,
+            bmwModel = "MGU-24-P",
+            expectLegacyWifiRequest = false,
+        )
+        assertNull(result.failure)
+        assertEquals("MockAP", result.endpoint!!.ssid)
+        assertEquals(49152, result.endpoint.airPlayPort)
+        assertEquals(0, result.wifiCallbacks)
+    }
+
+    @Test
+    fun mgu24AcceptsDelayedWifiDespiteOmittedCapabilities() {
+        val result = runBmwScenario(
+            BmwResponse.WIFI_AFTER_AVAILABILITY,
+            bmwModel = "MGU-24-P",
+            expectLegacyWifiRequest = false,
+        )
+        assertNull(result.failure)
+        assertEquals("MockAP", result.endpoint!!.ssid)
+        assertEquals(1, result.wifiCallbacks)
+    }
+
+    @Test
     fun bmwWifiAndStartSessionInOneReadProduceCompleteInitialEndpoint() {
         val result = runBmwScenario(BmwResponse.BOTH_AFTER_AVAILABILITY)
         assertEquals("MockAP", result.endpoint!!.ssid)
@@ -119,6 +144,8 @@ class Iap2SenderSessionTest {
         response: BmwResponse,
         silent: Boolean = false,
         timeoutMillis: Long = 10_000,
+        bmwModel: String = "MGU-50-P",
+        expectLegacyWifiRequest: Boolean = true,
     ): BmwResult {
         val pair = InMemoryStreamPair()
         val phone = Iap2LinkChannel(pair.sideA, name = "bmw-v2-phone")
@@ -128,6 +155,8 @@ class Iap2SenderSessionTest {
             receiver,
             bmwProbe = true,
             bmwSilent = silent,
+            bmwModel = bmwModel,
+            bmwNoProbeExpected = !expectLegacyWifiRequest,
             bmwDeclareHid = response == BmwResponse.WIFI_DURING_HID || response == BmwResponse.START_DURING_HID,
             bmwResponse = response,
             // 直接模拟本地取消/已确认断链；内存管道对端的 closePartner 只关闭输入端，
@@ -297,7 +326,7 @@ class Iap2SenderSessionTest {
             Iap2SenderSession(
                 phoneChannel,
                 log = { line -> println("PHONE $line") },
-                bluetoothMac = "02:00:00:00:58:02",
+                bluetoothMac = "02:64:00:00:00:11",
                 deviceName = "test-device",
             ).run(timeoutMillis = 10_000L)
 
@@ -337,7 +366,7 @@ class Iap2SenderSessionTest {
             Iap2SenderSession(
                 phoneChannel,
                 log = { line -> println("PHONE $line") },
-                bluetoothMac = "02:00:00:00:58:02",
+                bluetoothMac = "02:64:00:00:00:11",
                 deviceName = "test-device",
                 onEndpointUpdate = {
                     updates.set(it)
@@ -388,7 +417,7 @@ class Iap2SenderSessionTest {
             Iap2SenderSession(
                 phoneChannel,
                 log = { line -> println("PHONE $line") },
-                bluetoothMac = "02:00:00:00:58:02",
+                bluetoothMac = "02:64:00:00:00:11",
                 deviceName = "test-device",
             ).run(timeoutMillis = 10_000L)
 
@@ -424,6 +453,7 @@ class Iap2SenderSessionTest {
         private val bmwDeclareHid: Boolean = false,
         private val bmwResponse: BmwResponse = BmwResponse.IMMEDIATE_WIFI,
         private val onBmwClose: (() -> Unit)? = null,
+        private val bmwModel: String = "MGU-50-P",
     ) {
         private val parser = Iap2Csm.Parser()
         private val pending = ArrayDeque<Iap2Csm.Frame>()
@@ -435,7 +465,7 @@ class Iap2SenderSessionTest {
             send(
                 Iap2MessageIds.IDENTIFICATION_INFORMATION,
                 Iap2Csm.string(0, "MockCarPlay"),
-                Iap2Csm.string(1, if (bmwProbe) "MGU-50-P" else "MU-1"),
+                Iap2Csm.string(1, if (bmwProbe) bmwModel else "MU-1"),
                 Iap2Csm.string(2, if (bmwProbe) "BMW Group" else "Mock Manufacturer"),
                 if (audiDeclarations) {
                     Iap2Csm.u16List(6, intArrayOf(0x5703, 0xea03))

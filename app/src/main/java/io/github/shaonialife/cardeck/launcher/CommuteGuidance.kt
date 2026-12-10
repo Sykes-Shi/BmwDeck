@@ -14,7 +14,7 @@ private val visibleBounds = Regex("""\sV\S*\s+\S+\s+(-?\d+),(-?\d+)-(-?\d+),(-?\
 
 /** A parked or calculating map may retain both an old panel and zero-sized child views. */
 internal fun commuteGuidance(dump: String, display: Int, task: Int): CommuteGuidance {
-    if (task <= 0 || display <= 0) return CommuteGuidance.NONE
+    if (task <= 0 || display < 0) return CommuteGuidance.NONE
     var matching = false
     val visible = mutableSetOf<String>()
     for (line in dump.lineSequence()) {

@@ -20,9 +20,15 @@ class Iap2LinkChannel(
     private val lock = Object()
     private val controls = LinkedBlockingQueue<ByteArray?>()
     private val readyLatch = CountDownLatch(1)
+    private val peerInputLatch = CountDownLatch(1)
+    @Volatile private var receivedPeerInput = false
+
+    internal enum class CloseSource { APP_CLOSE, READ_EOF, READ_FAILURE, WRITE_FAILURE, LINK_ENGINE }
 
     @Volatile
-    private var terminated = false
+    internal var closeSource: CloseSource? = null
+        private set
+    private val terminated: Boolean get() = closeSource != null
     private var readySignalled = false
 
     /** 原始字节转储预算（每方向每连接），真车字节级对照用。 */
@@ -74,6 +80,9 @@ class Iap2LinkChannel(
         }
     }
 
+    internal fun awaitPeerInput(timeoutMillis: Long): Boolean =
+        peerInputLatch.await(timeoutMillis, TimeUnit.MILLISECONDS) && receivedPeerInput && !terminated
+
     /** 等待链路协商完成（会话 10 可写）。 */
     fun awaitReady(timeoutMillis: Long): Boolean {
         if (!readyLatch.await(timeoutMillis, TimeUnit.MILLISECONDS)) return false
@@ -92,7 +101,7 @@ class Iap2LinkChannel(
             if (terminated) return false
             val accepted = engine.sendControl(bytes, nowMillis(), awaitAck)
             drainOutputLocked()
-            return accepted
+            return accepted && !terminated
         }
     }
 
@@ -110,7 +119,7 @@ class Iap2LinkChannel(
     }
 
     override fun close() {
-        finish(null)
+        finish(CloseSource.APP_CLOSE)
     }
 
     // ---- 内部 ----
@@ -125,12 +134,16 @@ class Iap2LinkChannel(
             while (true) {
                 val count = stream.read(buffer)
                 if (count < 0) {
-                    finish(null)
+                    finish(CloseSource.READ_EOF)
                     return
                 }
                 if (count == 0) continue
                 synchronized(lock) {
                     if (terminated) return
+                    if (!receivedPeerInput) {
+                        receivedPeerInput = true
+                        peerInputLatch.countDown()
+                    }
                     dumpInbound(buffer.copyOf(count))
                     engine.feed(buffer.copyOf(count), nowMillis())
                     processEventsLocked()
@@ -139,7 +152,7 @@ class Iap2LinkChannel(
                 }
             }
         } catch (error: Throwable) {
-            finish(error.message ?: error.javaClass.simpleName)
+            finish(CloseSource.READ_FAILURE, error.message ?: error.javaClass.simpleName)
         }
     }
 
@@ -195,7 +208,7 @@ class Iap2LinkChannel(
                 }
 
                 is Iap2LinkEngine.Event.Dead -> {
-                    finishLocked(event.reason?.let { IOException(it) })
+                    finishLocked(CloseSource.LINK_ENGINE, event.reason?.let { IOException(it) })
                     signalReadyLocked()
                     return
                 }
@@ -210,7 +223,7 @@ class Iap2LinkChannel(
         try {
             stream.write(bytes)
         } catch (error: IOException) {
-            finishLocked(error)
+            finishLocked(CloseSource.WRITE_FAILURE, error)
         }
         signalReadyLocked()
     }
@@ -229,21 +242,22 @@ class Iap2LinkChannel(
         }
     }
 
-    private fun finish(reason: String?) {
-        synchronized(lock) { finishLocked(reason?.let { IOException(it) }) }
+    private fun finish(source: CloseSource, reason: String? = null) {
+        synchronized(lock) { finishLocked(source, reason?.let { IOException(it) }) }
     }
 
-    private fun finishLocked(failure: IOException?) {
+    private fun finishLocked(source: CloseSource, failure: IOException?) {
         if (terminated) return
-        terminated = true
+        closeSource = source
         controls.offer(POISON) // 哨兵：唤醒阻塞的接收方（LBQ 不接受 null）
         readyLatch.countDown()
+        peerInputLatch.countDown()
         lock.notifyAll()
         runCatching { stream.close() }
         if (failure != null) {
-            log("LINK closed: ${failure.message}")
+            log("LINK closed: ${failure.message} source=$source")
         } else {
-            log("LINK closed")
+            log("LINK closed source=$source")
         }
     }
 

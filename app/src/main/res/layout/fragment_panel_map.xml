@@ -16,10 +16,16 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="百度地图汽车版"
+            android:text="中控默认地图"
             android:textColor="?attr/panelText"
             android:textSize="18sp"
             android:textStyle="bold" />
+
+        <RadioGroup
+            android:id="@+id/carMapChoices"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical" />
 
         <TextView
             android:id="@+id/carMapStatus"
@@ -33,7 +39,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="手机上照常使用百度地图手机版。两边可以分别选择目的地。"
+            android:text="首页地图卡和导航键使用所选应用。手机上的百度地图手机版保持独立。"
             android:textColor="?attr/panelMuted"
             android:textSize="13sp" />
 
@@ -52,8 +58,10 @@
             android:layout_height="wrap_content"
             android:orientation="vertical">
             <RadioButton android:id="@+id/mapUiScale100" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp" android:text="原大小 · 100%" android:textColor="?attr/panelText" android:textSize="14sp" />
-            <RadioButton android:id="@+id/mapUiScale125" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp" android:text="放大 · 125%（默认）" android:textColor="?attr/panelText" android:textSize="14sp" />
+            <RadioButton android:id="@+id/mapUiScale125" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp" android:text="放大 · 125%" android:textColor="?attr/panelText" android:textSize="14sp" />
+            <RadioButton android:id="@+id/mapUiScale135" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp" android:text="放大 · 135%（默认）" android:textColor="?attr/panelText" android:textSize="14sp" />
             <RadioButton android:id="@+id/mapUiScale150" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp" android:text="更大 · 150%" android:textColor="?attr/panelText" android:textSize="14sp" />
+            <RadioButton android:id="@+id/mapUiScale160" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="48dp" android:text="更大 · 160%" android:textColor="?attr/panelText" android:textSize="14sp" />
         </RadioGroup>
 
         <TextView
@@ -67,7 +75,8 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
-            android:text="分屏显示"
+            android:id="@+id/baiduWideTitle"
+            android:text="百度分屏显示"
             android:textColor="?attr/panelText"
             android:textSize="16sp"
             android:textStyle="bold" />
@@ -84,6 +93,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:id="@+id/baiduWideHint"
             android:text="为搜索栏和红绿灯留出空间。分屏文字可能较小，展开地图后使用上方所选大小。下次连接生效。"
             android:textColor="?attr/panelMuted"
             android:textSize="12sp" />

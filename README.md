@@ -6,8 +6,8 @@ BmwDeck is an experimental Android project based on [CarDeck](https://github.com
 
 ## 新手入口
 
-- [V61 兼容版源码](https://github.com/Sykes-Shi/BmwDeck/tree/v61-compat-source) · [V61 发布说明](https://github.com/Sykes-Shi/BmwDeck/releases/tag/v61-compat-source) · [历版更新记录](CHANGELOG.md)
-- 初次体验可按下方「从源码构建」生成手机端应用。已安装中控版的用户可直接看[首次连接教程](docs/QUICKSTART.md)。
+- [V64 阶段更新](CHANGELOG.md#v64--连接通用适配与启动恢复) · [首次连接教程](docs/QUICKSTART.md) · [V61 历史发布说明](https://github.com/Sykes-Shi/BmwDeck/releases/tag/v61-compat-source)
+- 初次体验可按下方「从源码构建」生成手机端应用。
 - GitHub 现提供源码和版本说明。V46、V47 的历史安装包已撤下，仍可查阅 [V47 版本说明](https://github.com/Sykes-Shi/BmwDeck/releases/tag/v47-public-preview)和 [V55 手机界面更新说明](https://github.com/Sykes-Shi/BmwDeck/releases/tag/v55-update-notes)。
 
 ## 车机兼容性：社区试用反馈（2026 年 11 月）
@@ -17,11 +17,11 @@ BmwDeck is an experimental Android project based on [CarDeck](https://github.com
 
 这些是用户反馈的连接个例；车机固件、手机型号、系统版本及其他功能尚未全面验证，不代表对应代际的所有车型均可用，也不代表原车不带无线 CarPlay 的车机可用。本项目仍主要围绕 iDrive 7 优化，更多车型与手机组合正在探索。欢迎在 [Issues](https://github.com/Sykes-Shi/BmwDeck/issues) 补充配置与测试结果。
 
-V61 的手机和车机档案用于分别保存各组合的设置。对真我 GT5 配 iDrive 9 这一组合，自动声音模式会检查双方的格式支持。若车机声明支持 AAC 48 kHz 且手机具备相应编码器，就优先尝试该格式。其他组合按实际声明协商，也可手动选择。车机是否持续出声需要在对应车辆上验证。
+手机和车机档案可分别保存各组合的设置。没有对应专属档案时，可在「偏好 → 车机、手机与音频模式」选择「通用适配」。对真我 GT5 配 iDrive 9 这一组合，自动声音模式会检查双方的格式支持。若车机声明支持 AAC 48 kHz 且手机具备相应编码器，就优先尝试该格式。其他组合按实际声明协商，也可手动选择。车机是否持续出声需要在对应车辆上验证。
 
 ## 项目状态
 
-当前仓库提供 **V61 中控兼容版**（`0.1.13-v61-compat`，versionCode 181）。两种构建配置均生成兼容版。请在停车时完成首次配置。历史中控版本仍可查阅。[V58 源码](https://github.com/Sykes-Shi/BmwDeck/tree/v58-source) · [免责声明](DISCLAIMER.md)
+当前主分支提供 **V64 中控兼容版**源码（`0.1.13-v64-compat.205`，versionCode 205）。两种构建配置均生成兼容版。连接和音频的专项调整已做单元测试，相关车机和手机组合仍在停车复测。请在停车时完成首次配置。[V61 历史源码](https://github.com/Sykes-Shi/BmwDeck/tree/v61-compat-source) · [免责声明](DISCLAIMER.md)
 
 仪表导航测试版作为独立版本开发，使用不同的应用 ID；其源码见 [cluster-test 分支](https://github.com/Sykes-Shi/BmwDeck/tree/cluster-test)，相关功能仍在实验与验证中。两版应分别安装授权，使用时一次只运行并连接其中一版。
 
@@ -31,9 +31,9 @@ V61 的手机和车机档案用于分别保存各组合的设置。对真我 GT5
 
 - 选定已配对车机后，可在手机「偏好 → 车机、手机与音频模式」为每组车机和手机保存声音设置。默认自动协商，也可手动选 PCM 或 AAC，并指定首选格式不可用时是否尝试其他格式。下次连接生效。
 - 手机连接页显示蓝牙、车机热点、邀请、投屏会话和首帧的进度。再次上车时可查看卡在哪一步。「诊断 → 车端定位观测」显示有效定位的到达时间与更新间隔，地图沿用原定位来源。
-- 中控导航固定使用 Android 手机上的百度地图汽车版。首页地图、「回家」「去公司」和已映射的 MAP / NAV 按键都打开汽车版。手机上的百度地图手机版可独立导航。
+- 在「中控地图」选择已安装的地图应用，默认使用百度地图汽车版。「回家」「去公司」继续使用百度地图汽车版中保存的地址。手机上的地图可独立导航。
 - 增加旋钮、方向盘及车机快捷键相关的输入处理、诊断和校准功能；具体可用按键取决于车机上报的信号。
-- 支持媒体信息及歌词显示，可选择使用在线歌词查询。
+- 首页音乐卡、车载播放页和媒体按键可跟随正在播放的应用，也可固定使用同一音乐来源。支持媒体信息与歌词显示，可选择使用在线歌词查询。
 - 提供网络连接、声音和输入等诊断信息，便于排查兼容问题。
 
 ## 使用条件
@@ -56,9 +56,9 @@ V61 的手机和车机档案用于分别保存各组合的设置。对真我 GT5
 gradlew.bat :app:assembleDebug
 ```
 
-构建完成后，可将本机生成的 `app/build/outputs/apk/debug/app-debug.apk` 安装到 Android 手机。开发构建的版本名为 `0.1.13-v61-compat-dev`，应用 ID 为 `io.github.shaonialife.cardeck.bmwprobe.compat.dev`。首次使用需单独授予 Shizuku 权限，一次只连接其中一个应用。
+构建完成后，可将本机生成的 `app/build/outputs/apk/debug/app-debug.apk` 安装到 Android 手机。开发构建的版本名为 `0.1.13-v64-compat.205-dev`，应用 ID 为 `io.github.shaonialife.cardeck.bmwprobe.compat.dev`。首次使用需单独授予 Shizuku 权限，一次只连接其中一个应用。
 
-`release` 构建的应用 ID 为 `io.github.shaonialife.cardeck.bmwprobe.compat`，版本为 `0.1.13-v61-compat`（versionCode 181）。Gradle 通过环境变量 `CARDECK_RELEASE_STORE`、`CARDECK_RELEASE_PASSWORD` 读取仓库外的 PKCS12 签名文件与口令，alias 为 `cardeck-bmw`。省略这些配置会生成未签名产物。要覆盖手机上已有的同包名应用，签名须与原安装一致。
+`release` 构建的应用 ID 为 `io.github.shaonialife.cardeck.bmwprobe.compat`，版本为 `0.1.13-v64-compat.205`（versionCode 205）。Gradle 通过环境变量 `CARDECK_RELEASE_STORE`、`CARDECK_RELEASE_PASSWORD` 读取仓库外的 PKCS12 签名文件与口令，alias 为 `cardeck-bmw`。省略这些配置会生成未签名产物。要覆盖手机上已有的同包名应用，签名须与原安装一致。
 
 ## 致谢与许可
 

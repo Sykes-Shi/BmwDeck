@@ -17,6 +17,16 @@ class BmwEarlyGreetingTest {
     }
 
     @Test
+    fun mgu24CarPlayReceivesReadyBeforeHidAndWifiRequest() {
+        runScenario(earlyGreeting = true, preferCtrlInvitation = false, model = "MGU-24-P")
+    }
+
+    @Test
+    fun mgu24OrdinaryBluetoothRetainsOriginalOrdering() {
+        runScenario(earlyGreeting = false, model = "MGU-24-P", eaName = "de.bmw.a4a.bt")
+    }
+
+    @Test
     fun carPlayWifiArrivingDuringHidIsDeliveredWithoutAnotherRequest() {
         runScenario(earlyGreeting = true, earlyWifi = true)
     }

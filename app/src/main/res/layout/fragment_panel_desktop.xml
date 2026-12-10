@@ -9,6 +9,20 @@
     android:paddingBottom="10dp">
 
     <TextView
+        android:id="@+id/settingsMusicSource"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:paddingHorizontal="8dp"
+        android:gravity="center_vertical"
+        android:maxLines="1"
+        android:ellipsize="end"
+        android:textColor="?attr/panelMuted"
+        android:textSize="16sp"
+        android:background="?android:attr/selectableItemBackground"
+        android:focusable="true"
+        android:clickable="true" />
+
+    <TextView
         android:id="@+id/settingsCount"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

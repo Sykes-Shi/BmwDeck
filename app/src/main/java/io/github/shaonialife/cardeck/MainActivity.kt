@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -26,11 +28,16 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
 import io.github.shaonialife.cardeck.audio.AudioCaptureMode
+import io.github.shaonialife.cardeck.audio.CompatAudioMode
+import io.github.shaonialife.cardeck.audio.CompatAudioPrefs
+import io.github.shaonialife.cardeck.audio.Id6AudioTrial
 import io.github.shaonialife.cardeck.audio.ConnectionAudioSettings
 import io.github.shaonialife.cardeck.audio.ConnectionSound
 import io.github.shaonialife.cardeck.ui.ConnectionAudioDialog
 import io.github.shaonialife.cardeck.audio.AudioSender
+import io.github.shaonialife.cardeck.bt.XiaomiBluetoothProfileCompat
 import io.github.shaonialife.cardeck.bt.BtProfiles
+import io.github.shaonialife.cardeck.bt.IqooId7BluetoothCompat
 import io.github.shaonialife.cardeck.bt.TargetDevicePrefs
 import io.github.shaonialife.cardeck.input.TouchRouter
 import io.github.shaonialife.cardeck.launcher.VirtualLauncher
@@ -53,6 +60,19 @@ import io.github.shaonialife.cardeck.ui.WallpaperStore
 import io.github.shaonialife.cardeck.util.Bg
 import io.github.shaonialife.cardeck.util.LogExporter
 import java.util.Locale
+
+internal inline fun gt5AudioRecoveryVisibility(
+    compatEdition: Boolean,
+    pictureSent: Boolean,
+    canRetry: () -> Boolean,
+): Int = if (compatEdition && pictureSent && canRetry()) View.VISIBLE else View.GONE
+
+internal fun connectionAudioStatusLabel(gt5Session: Boolean, sending: Boolean): Int = when {
+    gt5Session && sending -> R.string.gt5_phone_audio_sending
+    gt5Session -> R.string.gt5_phone_audio_not_sending
+    sending -> R.string.connection_car_audio_on
+    else -> R.string.connection_car_audio_off
+}
 
 /**
  * 手机端分为连接、偏好和诊断，可独立切换查看。
@@ -271,6 +291,34 @@ class MainActivity : AppCompatActivity() {
     private var audioGrantStep: AudioGrantStep? = null
     private var grantDeadline = 0L
 
+    internal data class Id6AudioSelection(val trial: Id6AudioTrial, val mode: CompatAudioMode)
+    // Keep the live session identity across Activity recreation. Process death retires the session itself.
+    internal class Id6AudioConsentState : androidx.lifecycle.ViewModel() {
+        var pending: Id6AudioSelection? = null
+        fun take(): Id6AudioSelection? = pending.also { pending = null }
+    }
+    private val id6AudioConsent by lazy { androidx.lifecycle.ViewModelProvider(this)[Id6AudioConsentState::class.java] }
+    private val id6ProjectionLauncher =
+        activityResultRegistry.register("id6-audio-consent", this, ActivityResultContracts.StartActivityForResult()) { result ->
+            val (trial, mode) = id6AudioConsent.take() ?: return@register
+            if (SessionController.availableId6AudioTrial() !== trial) {
+                snack("本轮试播条件已变化，请在画面稳定后重新选择")
+                return@register
+            }
+            val data = result.data
+            if (result.resultCode != RESULT_OK || data == null) {
+                log("ID6-AUDIO: 用户取消声音授权，继续仅画面")
+                snack("已取消试播，继续仅画面")
+                return@register
+            }
+            try {
+                CarPlayService.startId6AudioTrial(applicationContext, trial, mode, result.resultCode, data)
+            } catch (error: RuntimeException) {
+                log("ID6-AUDIO: 声音服务启动失败 ${error.javaClass.simpleName}")
+                snack("声音服务未能启动，可重新试播")
+            }
+        }
+
     private val projectionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val waiting = audioGrantStep ?: return@registerForActivityResult
@@ -348,6 +396,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun showAudioChoiceDialog() {
         if (audioGrantStep != null) return
+        if (selectedId6Target()) {
+            beginWithAudio(ConnectionAudioSettings(ConnectionSound.SILENT))
+            return
+        }
         val settings = ConnectionAudioSettings.read(this)
         if (settings.sound != ConnectionSound.ASK) {
             log("MODE: 使用记住的连接声音 ${settings.sound.key}")
@@ -363,6 +415,10 @@ class MainActivity : AppCompatActivity() {
     private fun editConnectionSound() {
         if (audioGrantStep != null) return
         automaticVisit = null
+        if (showId6SoundControls()) {
+            chooseId6AudioTrialMode()
+            return
+        }
         val authorize = if (CarPlayService.mediaProjection == null) {
             { full: Boolean -> requestSoundGrant(forConnection = false, wholeScreen = full) }
         } else null
@@ -371,6 +427,70 @@ class MainActivity : AppCompatActivity() {
             updateReadyRow()
             snack("已保存下次连接的声音设置")
         }
+    }
+
+    private fun selectedId6Target(): Boolean = BuildConfig.COMPAT_EDITION &&
+        CompatAudioPrefs.forTarget(this, TargetDevicePrefs.get(this)?.address).useOnePlusId6Fixes
+
+    private fun showId6SoundControls(): Boolean =
+        SessionController.isOnePlusId6Session() || (!SessionController.isSessionRunning() && selectedId6Target())
+
+    private fun id6AudioStatus(): String {
+        val trial = SessionController.availableId6AudioTrial()
+        return when {
+            id6AudioConsent.pending != null || (trial != null && CarPlayService.isPreparingTrial(trial)) -> "正在等待声音授权"
+            SessionController.audioSender?.isRunning == true -> "本轮正在试播"
+            SessionController.hasAttemptedId6AudioTrial() -> "本轮已试播，可在下次连接时更换格式"
+            trial != null -> "画面已稳定 · 点此选择格式试播"
+            else -> "先连接画面，稳定后可试播"
+        }
+    }
+
+    private fun chooseId6AudioTrialMode() {
+        val trial = SessionController.availableId6AudioTrial()
+        if (trial == null || id6AudioConsent.pending != null || CarPlayService.isPreparingTrial(trial)) {
+            snack(id6AudioStatus())
+            return
+        }
+        val profiles = SessionController.declaredId6AudioProfiles(trial)
+        val preferred = SessionController.id6AudioDefaultMode(trial)
+        DarkMessageDialog.show(
+            activity = this,
+            title = "音频播放模式",
+            message = "确认车机画面和旋钮正常后，选择本轮试播格式。每次连接只试一种。",
+            actions = CompatAudioMode.entries.map { mode ->
+                val available = profiles.any { mode.codec == null || mode.codec == it.codec }
+                val name = if (mode == CompatAudioMode.AUTO) "自动" else mode.name
+                DarkMessageDialog.Action(
+                    label = when {
+                        available -> name
+                        mode == CompatAudioMode.PCM -> "PCM（车机未声明可用档位）"
+                        else -> "$name（无可用档位）"
+                    },
+                    emphasis = if (available && preferred == mode) DarkMessageDialog.Emphasis.PRIMARY else DarkMessageDialog.Emphasis.TEXT,
+                    dismissOnClick = available,
+                ) {
+                    if (!available) {
+                        snack("本轮车机声明与手机编码能力无匹配档位")
+                        return@Action
+                    }
+                    if (id6AudioConsent.pending != null || SessionController.availableId6AudioTrial() !== trial || CarPlayService.isPreparingTrial(trial)) {
+                        snack(id6AudioStatus())
+                        return@Action
+                    }
+                    id6AudioConsent.pending = Id6AudioSelection(trial, mode)
+                    log("ID6-AUDIO: 用户申请试播 播放模式=$name")
+                    try {
+                        val manager = getSystemService(android.media.projection.MediaProjectionManager::class.java)
+                        id6ProjectionLauncher.launch(manager.createScreenCaptureIntent())
+                    } catch (error: RuntimeException) {
+                        id6AudioConsent.pending = null
+                        log("ID6-AUDIO: 无法打开授权窗口 ${error.javaClass.simpleName}")
+                        snack("声音授权窗口未打开，请重试")
+                    }
+                }
+            },
+        )
     }
 
     /** 「取消连接」确认弹窗（防误触）：中止当前连接尝试并断开蓝牙/WiFi 链路。 */
@@ -665,6 +785,8 @@ class MainActivity : AppCompatActivity() {
     private fun beginWithAudio(settings: ConnectionAudioSettings) {
         val enabled = settings.sound == ConnectionSound.PLAY
         SessionController.audioEnabledForSession = enabled
+        // 采音选择不改变 AAC/PCM 协商和车机音频档位。
+        SessionController.audioPreferCompat = false
         if (!enabled) {
             log("MODE: 本次连接仅推视频（未开启车机侧声音）")
             startConnectionNow()
@@ -757,6 +879,7 @@ class MainActivity : AppCompatActivity() {
         heroSubline = findViewById(R.id.heroSubline)
         heroStats = findViewById(R.id.heroStats)
         findViewById<View>(R.id.btnRefreshBmwScreen).setOnClickListener { SessionController.requestBmwScreenRefresh() }
+        findViewById<View>(R.id.btnRetryGt5Audio).setOnClickListener { SessionController.retryGt5Audio(this) }
         heroProgress = findViewById(R.id.heroProgress)
         ctaButton = findViewById(R.id.ctaButton)
         ctaIcon = findViewById(R.id.ctaIcon)
@@ -886,10 +1009,12 @@ class MainActivity : AppCompatActivity() {
         renderConsole(SessionController.logText())
 
         setUpUiControls()
-        findViewById<View>(R.id.btnCompatibilityProfiles).apply {
-            visibility = View.VISIBLE
-            setOnClickListener {
-                io.github.shaonialife.cardeck.ui.CompatAudioDialog(this@MainActivity, ::showTargetPicker).open()
+        if (BuildConfig.COMPAT_EDITION) {
+            findViewById<View>(R.id.btnCompatibilityProfiles).apply {
+                visibility = View.VISIBLE
+                setOnClickListener {
+                    io.github.shaonialife.cardeck.ui.CompatAudioDialog(this@MainActivity, ::showTargetPicker, ::refreshCompatibilityLabel).open()
+                }
             }
         }
         findViewById<androidx.appcompat.widget.SwitchCompat>(R.id.carWifiAutoSwitch).apply {
@@ -1052,8 +1177,22 @@ class MainActivity : AppCompatActivity() {
                         "若提示\"无法访问互联网\"请选择保持连接",
                 )
             } else {
-                snack("暂无热点密码——蓝牙连上后自动获取")
-                log("WiFi: 尚未拿到热点密码（需蓝牙会话 0x5703）——打开 WLAN 设置手动选择 \"$ssid\"")
+                val appBound = SessionController.hasBoundCarWifi()
+                val systemWifiPresent = runCatching {
+                    val manager = getSystemService(ConnectivityManager::class.java) ?: return@runCatching null
+                    manager.allNetworks.any { network ->
+                        manager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                    }
+                }.getOrNull()
+                val message = when {
+                    appBound -> "应用已接入车机热点，可返回查看连接进度"
+                    systemWifiPresent == true -> "系统已有 Wi‑Fi 连接，应用仍在等待车机热点信息"
+                    ssid.isEmpty() -> "等待车机提供热点名称，请从车机发起连接"
+                    else -> "应用尚未收到车机热点密码"
+                }
+                snack(message)
+                log("WiFi: 打开系统 WLAN · 热点框有值=${ssid.isNotEmpty()} 已收到密码=false " +
+                    "系统有WiFi=$systemWifiPresent 应用绑定车机热点=$appBound")
             }
             try {
                 startActivity(android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS))
@@ -1236,6 +1375,9 @@ class MainActivity : AppCompatActivity() {
         updateConnectedSubline()
         updateHeroStats()
         updateAudioTag()
+        findViewById<View>(R.id.gt5AudioRecovery).visibility = gt5AudioRecoveryVisibility(
+            BuildConfig.COMPAT_EDITION, s == HeroState.CONNECTED, SessionController::canRetryGt5Audio,
+        )
         updateReadyRow()
         updateShizukuChip()
     }
@@ -1316,7 +1458,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateAudioTag() {
-        if (heroState != HeroState.CONNECTED) return
+        val pictureSent = heroState == HeroState.CONNECTED
+        val gt5Session = BuildConfig.COMPAT_EDITION && pictureSent && SessionController.isGt5AudioSession()
+        findViewById<View>(R.id.gt5MainAudioHint).visibility =
+            if (gt5Session && SessionController.gt5MainAudioReturnPending()) View.VISIBLE else View.GONE
+        if (!pictureSent) return
         val on =
             SessionController.audioEnabledForSession &&
                 SessionController.audioSender?.isRunning == true
@@ -1327,7 +1473,19 @@ class MainActivity : AppCompatActivity() {
             )!!
         DrawableCompat.setTint(icon.mutate(), getColor(if (on) R.color.m3_ok else R.color.m3_outline))
         audioTag.setCompoundDrawablesWithIntrinsicBounds(icon, null, null, null)
-        audioTag.text = if (on) "车机侧声音 · 开启" else "车机侧声音 · 关闭"
+        audioTag.setText(connectionAudioStatusLabel(gt5Session, on))
+    }
+
+    private fun refreshCompatibilityLabel() {
+        if (BuildConfig.COMPAT_EDITION) {
+            val address = TargetDevicePrefs.get(this)?.address
+            val label = if (CompatAudioPrefs.isUniversal(this, address)) {
+                R.string.phone_compat_profiles_universal
+            } else {
+                R.string.phone_compat_profiles
+            }
+            findViewById<TextView>(R.id.btnCompatibilityProfiles).setText(label)
+        }
     }
 
     /**
@@ -1336,6 +1494,7 @@ class MainActivity : AppCompatActivity() {
      * Shizuku 是**硬性前置**（未就绪时连接会被拦下），所以计入总数并单独渲染状态行。
      */
     private fun updateReadyRow() {
+        refreshCompatibilityLabel()
         var ready = 0
         val shizukuState = ShizukuGate.state(this)
         val shizukuReady = shizukuState == ShizukuGate.State.READY && CarInputClient.isReady()
@@ -1408,7 +1567,7 @@ class MainActivity : AppCompatActivity() {
         }
         val settings = ConnectionAudioSettings.read(this)
         val sharingActive = CarPlayService.mediaProjection != null
-        audioDesc.text = when (settings.sound) {
+        audioDesc.text = if (showId6SoundControls()) id6AudioStatus() else when (settings.sound) {
             ConnectionSound.SILENT -> "仅画面"
             ConnectionSound.ASK -> if (sharingActive) "本次已授权" else "每次询问"
             ConnectionSound.PLAY -> when {
@@ -1454,6 +1613,8 @@ class MainActivity : AppCompatActivity() {
 
     /** 扫描期间点过「配对」的设备地址（配对完成后自动选中为目标）。 */
     private var pendingBondAddress: String? = null
+    private var guidedBond: TargetDevicePrefs.Target? = null
+    private var guidedBondTimeout: Runnable? = null
 
     private data class TargetPickerEntry(
         val address: String,
@@ -1515,6 +1676,7 @@ class MainActivity : AppCompatActivity() {
         view.findViewById<TextView>(R.id.btnRescan).setOnClickListener { startTargetScan(dialog) }
         renderBondedGroup(view)
         dialog.setOnDismissListener {
+            cancelGuidedBond()
             stopTargetScan()
             targetPicker = null
             pendingBondAddress = null
@@ -1620,6 +1782,10 @@ class MainActivity : AppCompatActivity() {
      * 发现结果按地址去重、排除已配对设备（它们在上一组）；点「配对」调 createBond()。
      */
     private fun startTargetScan(dialog: androidx.appcompat.app.AlertDialog) {
+        if (guidedBond != null) {
+            pickerNotice("请先在手机和车机上完成本次蓝牙配对")
+            return
+        }
         val adapter =
             try {
                 (getSystemService(Context.BLUETOOTH_SERVICE) as android.bluetooth.BluetoothManager)
@@ -1721,7 +1887,7 @@ class MainActivity : AppCompatActivity() {
             inflateTargetRow(
                 name = name,
                 address = "$address · ${rssi}dBm",
-                action = "配对",
+                action = if (IqooId7BluetoothCompat.enabled(this, TargetDevicePrefs.Target(address, name))) "配对并连接" else "配对",
                 highlighted = false,
                 iconTint = R.color.m3_amber,
             ) {
@@ -1732,6 +1898,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 点击未配对设备：先停扫描（扫描期间配对易失败），再 createBond()。 */
     private fun beginBond(device: BluetoothDevice) {
+        if (pendingBondAddress != null) return
         val address =
             try {
                 device.address
@@ -1739,8 +1906,31 @@ class MainActivity : AppCompatActivity() {
                 return
             }
         stopDiscoveryOnly()
-        pendingBondAddress = address
         val name = deviceDisplayName(device)
+        val target = TargetDevicePrefs.Target(address, name)
+        if (IqooId7BluetoothCompat.enabled(this, target)) {
+            if (SessionController.isSessionRunning() || SessionController.sessionStarting.get()) {
+                pickerNotice("请先结束当前连接，再重新配对")
+                return
+            }
+            if (ShizukuGate.state(this) != ShizukuGate.State.READY || !CarInputClient.isReady()) {
+                pickerNotice("请在连接准备中启动 Shizuku 和触控服务")
+                return
+            }
+            if (!SessionController.startFirstCarPlayPairing(this, target)) {
+                pickerNotice("CarPlay 蓝牙监听启动失败，请检查蓝牙后重试")
+                return
+            }
+            guidedBond = target
+            targetPicker?.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            guidedBondTimeout = Runnable {
+                if (guidedBond !== target) return@Runnable
+                cancelGuidedBond()
+                log("BT-PAIR: 等待首次配对确认超时")
+                pickerNotice("请回到车机 Apple CarPlay 搜索页面，再尝试配对")
+            }.also { mainHandler.postDelayed(it, 90_000L) }
+        }
+        pendingBondAddress = address
         val ok =
             try {
                 device.createBond()
@@ -1753,9 +1943,29 @@ class MainActivity : AppCompatActivity() {
             pickerNotice("正在配对「$name」：请在系统弹窗确认")
         } else {
             pendingBondAddress = null
+            val wasGuided = guidedBond != null
+            cancelGuidedBond()
             log("BT-PAIR: 配对「$name」($address) 发起失败（设备可能已配对或蓝牙忙）")
-            pickerNotice("无法发起配对——请在系统蓝牙设置中手动配对")
+            pickerNotice(
+                if (wasGuided) "无法发起配对，请确认车机停在 Apple CarPlay 搜索页面后重试"
+                else "无法发起配对——请在系统蓝牙设置中手动配对",
+            )
         }
+    }
+
+    private fun takeGuidedBond(): TargetDevicePrefs.Target? {
+        val target = guidedBond ?: return null
+        guidedBond = null
+        guidedBondTimeout?.let { mainHandler.removeCallbacks(it) }
+        guidedBondTimeout = null
+        targetPicker?.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        return target
+    }
+
+    private fun cancelGuidedBond() {
+        val target = takeGuidedBond() ?: return
+        pendingBondAddress = null
+        SessionController.cancelFirstCarPlayPairing(this, target)
     }
 
     /**
@@ -1837,15 +2047,34 @@ class MainActivity : AppCompatActivity() {
                 pendingBondAddress = null
                 val name = deviceDisplayName(device)
                 log("BT-PAIR: ✓ 已与「$name」($address) 完成配对——自动设为目标")
+                val firstPairing = takeGuidedBond()
                 // 先关弹窗再提示：snackbar 在 Activity 窗口内，弹窗未关时会被盖住
                 dialog.dismiss()
                 setTarget(device, name)
+                if (firstPairing != null) {
+                    if (SessionController.completeFirstCarPlayPairing(firstPairing)) {
+                        log("BT-PAIR: 首次配对已完成，继续使用配对前开启的 CarPlay 监听")
+                        snack("已完成蓝牙配对，等待车机启动 CarPlay")
+                    } else {
+                        SessionController.cancelFirstCarPlayPairing(this, firstPairing)
+                        snack("蓝牙已配对，请点「启动连接」继续")
+                    }
+                    return
+                }
                 // 「只配对、不连接」：系统/车机在配对完成后常会自动建立 HFP/A2DP
                 // 连接，而奥迪实测这种「已连接」状态会让车机拒绝 CarPlay。立即与
                 // 1.5s 后各断一次（车机侧重连通常在这两个时间点之间发生）。
                 val app = applicationContext
+                val preserveProfiles = XiaomiBluetoothProfileCompat.enabled(app, address)
                 Bg.run("bt-pair-only") {
                     repeat(2) { attempt ->
+                        val selected = TargetDevicePrefs.get(app)
+                        if (selected == null || !TargetDevicePrefs.matches(selected, address)) return@run
+                        if (preserveProfiles || CompatAudioPrefs.isUniversal(app, address) ||
+                            BuildConfig.COMPAT_EDITION && CompatAudioPrefs.forTarget(app, address).useOnePlusId6Fixes) {
+                            log("BT-COMPAT: 配对完成，保留当前通话和媒体蓝牙")
+                            return@run
+                        }
                         val dropped = BtProfiles.disconnect(app, device)
                         if (dropped.isNotEmpty()) {
                             log(
@@ -1866,7 +2095,13 @@ class MainActivity : AppCompatActivity() {
 
             BluetoothDevice.BOND_NONE -> {
                 pendingBondAddress = null
+                val wasGuided = guidedBond != null
+                cancelGuidedBond()
                 log("BT-PAIR: 与 $address 配对未完成（用户取消或失败）")
+                if (wasGuided) {
+                    pickerNotice("配对未完成，请回到车机 Apple CarPlay 页面后重试")
+                    return
+                }
                 // 弹窗仍开着：用 Toast（浮在弹窗之上）+ 弹窗内状态行，不用被遮挡的 snackbar
                 pickerNotice("配对未完成——可再点「配对」重试，或到系统蓝牙设置手动配对")
             }
@@ -2610,6 +2845,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        cancelGuidedBond()
         super.onDestroy()
         mainHandler.removeCallbacks(awaitProjection)
         wifiJoinDialog?.cancel()

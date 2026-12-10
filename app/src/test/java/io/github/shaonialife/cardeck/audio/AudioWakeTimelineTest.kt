@@ -1,5 +1,7 @@
 package io.github.shaonialife.cardeck.audio
 
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -72,5 +74,20 @@ class AudioWakeTimelineTest {
         assertEquals(resumed.segment, cursor.syncPosition().segment)
         cursor.advance(2)
         assertEquals(resumed.segment + 1, cursor.syncPosition().segment)
+    }
+
+    @Test fun resumedSenderUsesANewPacketPositionAfterAnUnsentPacket() {
+        val cursor = AudioRtpCursor(1_024)
+        val interrupted = cursor.reserve(0, 100_000_000L, 48_000)
+        val resumed = cursor.reserve(0, 600_000_000L, 48_000, restarted = true)
+        assertEquals(24_000L, resumed.timestamp)
+        assertEquals(22_976L, resumed.missingSamples)
+        assertEquals(interrupted.sequence + 1, resumed.sequence)
+        assertEquals(interrupted.nonce + 1L, resumed.nonce)
+        assertTrue(resumed.marker)
+        assertEquals(1L, cursor.syncPosition().segment)
+        val next = cursor.reserve(0, 621_333_333L, 48_000)
+        assertEquals(25_024L, next.timestamp)
+        assertFalse(next.marker)
     }
 }

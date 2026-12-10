@@ -29,6 +29,7 @@ class CommuteShortcutTest {
         assertEquals(CommuteGuidance.PANEL, commuteGuidance("$header\n$panel", 6, 17))
         assertEquals(CommuteGuidance.NONE, commuteGuidance("$header\n${panel.replace("V.ED", "G.ED")}", 6, 17))
         assertEquals(CommuteGuidance.NONE, commuteGuidance("$header\n$panel", 0, 17))
+        assertEquals(CommuteGuidance.PANEL, commuteGuidance("$header\n$panel".replace("displayId=6", "displayId=0"), 0, 17))
         assertEquals(CommuteGuidance.NONE, commuteGuidance("$header\n$panel", 6, 1))
         assertEquals(CommuteGuidance.NONE, commuteGuidance("$header\n${header.replace("displayId=6", "displayId=60")}\n$panel", 6, 17))
     }

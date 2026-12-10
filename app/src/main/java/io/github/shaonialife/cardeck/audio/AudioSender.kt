@@ -12,6 +12,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.LockSupport
 
 /**
  * CarPlay 主音频发送端（手机 → 车机，RTP over UDP）。
@@ -38,7 +39,7 @@ import java.util.concurrent.atomic.AtomicLong
  * 每包 [SAMPLES_PER_PACKET] 样本帧
  * （48000Hz 立体声 16bit = 2048B 负载，总包 ~2084B，不超接收端 4096B 收包缓冲）。
  */
-class AudioSender(
+class AudioSender internal constructor(
     private val host: String,
     private val dataPort: Int,
     private val streamKey: ByteArray,
@@ -65,10 +66,20 @@ class AudioSender(
     private val mediaEpoch: () -> Long? = { 0L },
     compensatePhoneWake: Boolean = false,
     private val aacEncoderName: String? = null,
+    private val recoverAacTimeout: Boolean = false,
+    private val rtp: AudioRtpCursor = newRtpCursor(codec),
+    resumingTrack: Boolean = false,
+    private val retainedGt5Track: Boolean = false,
+    paceOnePlusId6AacPackets: Boolean = false,
 ) {
     private val captureMode = AudioCaptureMode
+    private val packetPacing = if (paceOnePlusId6AacPackets && codec == AudioCodec.AAC_LC) AacPacketPacing(sampleRate) else null
 
     companion object {
+        internal fun newRtpCursor(codec: AudioCodec) = AudioRtpCursor(
+            if (codec == AudioCodec.AAC_LC) AacLcEncoder.FRAME_SAMPLES.toLong() else SAMPLES_PER_PACKET.toLong(),
+        )
+
         const val CHANNELS = 2
 
         /**
@@ -160,7 +171,38 @@ class AudioSender(
      * RTP 游标（原本是采集循环里的局部变量）。提到字段上是因为**同步包线程**要读
      * 「当前/下一包时间戳」，否则锚点里的时间戳永远对不上真实发出的包。
      */
-    private val rtp = AudioRtpCursor(samplesPerPacket)
+    @Volatile private var restartClock = resumingTrack
+    @Volatile private var gt5SendReleased = !resumingTrack
+    private var manualFirstPacketPending = resumingTrack
+    @Volatile private var terminalAacTimeout = false
+    @Volatile private var cleanupComplete = false
+    private val captureFinished = java.util.concurrent.CountDownLatch(1)
+    @Volatile private var retiredForManualRetry = false
+
+    internal fun gt5RetryReason(): String? = when {
+        !retainedGt5Track -> null
+        !isRunning && cleanupComplete && captureFinished.count == 0L && terminalAacTimeout -> "AAC 输入超时，发送已停止"
+        !isRunning && cleanupComplete && captureFinished.count == 0L && retiredForManualRetry -> "继续上次手动恢复"
+        isRunning && captureStats.sustainedSilence(android.os.SystemClock.elapsedRealtime(), sampleRate, CHANNELS) -> "持续采到全零 PCM"
+        else -> null
+    }
+
+    /** Called in the serialized activation worker. The old capture cannot outlive the handoff. */
+    internal fun retireForGt5Retry(): Boolean {
+        if (gt5RetryReason() == null) return false
+        retiredForManualRetry = true
+        stop()
+        return try {
+            captureFinished.await(3, java.util.concurrent.TimeUnit.SECONDS) && cleanupComplete
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    internal fun releaseGt5RetryOutput() {
+        gt5SendReleased = true
+    }
     private val wakeTimeline = if (compensatePhoneWake) AudioWakeTimeline(sampleRate) else null
 
     internal fun onPhoneWake() {
@@ -238,6 +280,7 @@ class AudioSender(
     fun start(
         projection: MediaProjection,
         isCurrent: () -> Boolean = { true },
+        allowLaunch: () -> Boolean = { true },
     ): Boolean {
         if (!startClaimed.compareAndSet(false, true)) return running.get()
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -281,11 +324,8 @@ class AudioSender(
             // AAC 通路先把编码器立起来：编不出来就没必要采集（也避免「有包无声」的假象）
             if (codec == AudioCodec.AAC_LC) {
                 val encoder = AacLcEncoder(
-                    sampleRate,
-                    CHANNELS,
-                    wrapAdts = adtsFrames,
-                    encoderName = requireNotNull(aacEncoderName) { "AAC 编码器尚未选定" },
-                    log = log,
+                    sampleRate, CHANNELS, wrapAdts = adtsFrames, log = log,
+                    encoderName = aacEncoderName, recoverOnTimeout = recoverAacTimeout,
                 )
                 if (!encoder.start()) {
                     stop()
@@ -307,7 +347,7 @@ class AudioSender(
                 return false
             }
             synchronized(lifecycleLock) {
-                if (!current()) {
+                if (!current() || !allowLaunch()) {
                     capture.close()
                     throw IOException("capture_cancelled")
                 }
@@ -332,13 +372,17 @@ class AudioSender(
             Thread(
                 {
                     try {
-                        checkCurrent()
-                    } catch (error: Exception) {
-                        log("AUDIO: 启动采集失败 - ${error.message}")
-                        stop()
-                        return@Thread
+                        try {
+                            checkCurrent()
+                        } catch (error: Exception) {
+                            log("AUDIO: 启动采集失败 - ${error.message}")
+                            stop()
+                            return@Thread
+                        }
+                        runCaptureLoop()
+                    } finally {
+                        captureFinished.countDown()
                     }
-                    runCaptureLoop()
                 },
                 "audio-capture",
             ).apply {
@@ -389,6 +433,7 @@ class AudioSender(
             }
             logSendWindow("stop", force = true)
             log("AUDIO: 已停止 captureMode=${captureMode.diagnosticName}（共发 $packetsSent 包 / ${bytesSent / 1024}KB）")
+            cleanupComplete = true
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             Bg.run("audio-stop", cleanup)
@@ -456,7 +501,7 @@ class AudioSender(
                         while (running.get() && !client.isClosed) {
                             val epoch = mediaEpoch()
                             val position = rtp.syncPosition()
-                            if (epoch == null || (epoch != 0L && position.epoch != epoch) || !cadence.allow(position.segment)) {
+                            if (restartClock || epoch == null || (epoch != 0L && position.epoch != epoch) || !cadence.allow(position.segment)) {
                                 Thread.sleep(250)
                                 continue
                             }
@@ -512,6 +557,9 @@ class AudioSender(
         val frameBytes = framePcmBytes
         val pcm = ByteArray(frameBytes)
         var encoderEpoch: Long? = null
+        packetPacing?.let {
+            log("ID6-AUDIO: AAC 发送间隔试验 sender=$diagnosticSenderId sampleRate=$sampleRate minGapUs=${it.minimumGapNs / 1_000L}")
+        }
         try {
             while (running.get()) {
                 val epoch = mediaEpoch()
@@ -545,6 +593,7 @@ class AudioSender(
                 }
                 if (read < 0) break
                 if (read < frameBytes) continue // 残包（缓冲尾部）：丢弃，等下一个整包
+                if (!gt5SendReleased) continue
                 // Keep the live capture drained during the call. A read spanning either edge
                 // is discarded too, including an entire short call occurring inside one read.
                 if (epoch == null || mediaEpoch() != epoch) continue
@@ -567,7 +616,11 @@ class AudioSender(
                         encoderEpoch = epoch
                         val encodeStartedNs = android.os.SystemClock.elapsedRealtimeNanos()
                         try {
-                            encoder.encode(pcm, frameBytes).also { frames ->
+                            encoder.encode(
+                                pcm, frameBytes,
+                                isCurrent = { running.get() && !stopped.get() && mediaEpoch() == epoch },
+                                onRestart = { restartClock = true },
+                            ).also { frames ->
                                 sendStats.recordEncode(encodeStartedNs, android.os.SystemClock.elapsedRealtimeNanos(), frames.size)
                             }
                         } catch (error: Throwable) {
@@ -589,9 +642,22 @@ class AudioSender(
                 var sendFailed = false
                 for (payload in payloads) {
                     if (!running.get() || mediaEpoch() != epoch) break
+                    if (packetPacing?.awaitTurn(
+                            epoch,
+                            android.os.SystemClock::elapsedRealtimeNanos,
+                            LockSupport::parkNanos,
+                        ) { running.get() && mediaEpoch() == epoch && !Thread.currentThread().isInterrupted } == false
+                    ) {
+                        if (Thread.currentThread().isInterrupted) return
+                        break
+                    }
+                    if (!running.get() || mediaEpoch() != epoch) break
                     if (!sendPayload(payload, epoch)) {
                         sendFailed = true
                         break
+                    }
+                    if (recoverAacTimeout && mediaEpoch() == epoch) {
+                        aacEncoder?.notePacketSent(android.os.SystemClock.elapsedRealtimeNanos())
                     }
                 }
                 if (sendFailed) break
@@ -606,6 +672,7 @@ class AudioSender(
             }
         } catch (error: Throwable) {
             // 后台线程未捕获异常会杀死整个进程——音频异常绝不允许冒泡
+            terminalAacTimeout = recoverAacTimeout && error is AacInputTimeout && !captureCancelled.get()
             logSendWindow("capture_error", force = true)
             log("AUDIO: 采集线程异常退出 - ${error.message}")
         } finally {
@@ -621,23 +688,48 @@ class AudioSender(
     /** 封包 + 发送一包（同步更新 seq/ts/nonce 游标）。返回 false 表示链路已断。 */
     private fun sendPayload(payload: ByteArray, epoch: Long): Boolean {
         val sendStartedNs = android.os.SystemClock.elapsedRealtimeNanos()
+        packetPacing?.noteSendStarted(epoch, sendStartedNs)
         var wireBytes = 0
         var sent = false
         return try {
-            val missing = wakeTimeline?.missingSamples(sendStartedNs, rtp.timestamp, epoch) ?: 0L
-            val first = rtp.lastEpoch != epoch || missing > 0
-            val wire = sealPacket(payload, rtp.sequence, rtp.timestamp + missing, rtp.nonce, first)
-            wireBytes = wire.size
             val client = socket ?: return false
-            client.send(DatagramPacket(wire, wire.size))
-            rtp.advance(epoch, missing)
-            if (missing > 0) {
+            fun writePacket(sequence: Int, timestamp: Long, nonce: Long, marker: Boolean) {
+                val wire = sealPacket(payload, sequence, timestamp, nonce, marker)
+                wireBytes = wire.size
+                client.send(DatagramPacket(wire, wire.size))
+            }
+            val wakeGap = wakeTimeline?.missingSamples(sendStartedNs, rtp.timestamp, epoch) ?: 0L
+            val restarted = restartClock
+            val missing: Long
+            val first: Boolean
+            if (recoverAacTimeout || retainedGt5Track) {
+                val packet = synchronized(rtp) {
+                    if (!running.get() || mediaEpoch() != epoch) return false
+                    val position = rtp.reserve(epoch, sendStartedNs, sampleRate, wakeGap, restarted)
+                    writePacket(position.sequence, position.timestamp, position.nonce, position.marker)
+                    position
+                }
+                missing = packet.missingSamples
+                first = packet.marker
+                restartClock = false
+            } else {
+                missing = wakeGap
+                first = rtp.lastEpoch != epoch || missing > 0
+                writePacket(rtp.sequence, rtp.timestamp + missing, rtp.nonce, first)
+                rtp.advance(epoch, missing)
+            }
+            if (manualFirstPacketPending) {
+                manualFirstPacketPending = false
+                log("GT5-AUDIO: 手动恢复后 ${codec.name} 首包已发送 sender=$diagnosticSenderId seq=${(rtp.sequence - 1) and 0xFFFF} gapSamples=$missing")
+            } else if (restarted) {
+                log("AUDIO: 本机恢复后已发送首包，沿用当前音频流 sender=$diagnosticSenderId gapSamples=$missing")
+            } else if (missing > 0) {
                 log("AUDIO: 手机唤醒后重新对齐播放时钟 sender=$diagnosticSenderId epoch=$epoch missingSamples=$missing sampleRate=$sampleRate")
             } else if (first && epoch != 0L) {
                 log("AUDIO: 已发出通话后首个媒体包 sender=$diagnosticSenderId epoch=$epoch")
             }
             packetsSent++
-            bytesSent += wire.size
+            bytesSent += wireBytes
             sent = true
             true
         } catch (error: IOException) {

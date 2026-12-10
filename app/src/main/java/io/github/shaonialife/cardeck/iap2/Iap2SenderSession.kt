@@ -3,6 +3,7 @@ package io.github.shaonialife.cardeck.iap2
 import io.github.shaonialife.cardeck.airplay.BmwControlIapCompatibility
 import io.github.shaonialife.cardeck.transport.Iap2LinkChannel
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -48,6 +49,7 @@ class Iap2SenderSession(
     private val context: android.content.Context? = null,
     /** Limit diagnostic probes across all reconnects in the current app process. */
     private val bmwProbeAttempts: AtomicInteger = sharedBmwProbeAttempts,
+    private val reportHotspotWait: Boolean = false,
 ) {
     /** 从 0x5703 + 0x4301 解析出的接收端信息。 */
     data class CarPlayEndpoint(
@@ -77,6 +79,11 @@ class Iap2SenderSession(
     )
 
     private val parser = Iap2Csm.Parser()
+
+    private fun hotspotWaitFailure(start: Long, reason: String): IOException {
+        val ms = (System.nanoTime() - start) / 1_000_000L
+        return IOException("本次未取得车机热点凭据：$reason（实际等待 ${ms}ms）。可在车机移动设备中重新选择本手机的 CarPlay 连接")
+    }
 
     /** 刚解析、尚未分类的帧（到达顺序）。 */
     private val receivedFrames = ArrayDeque<Iap2Csm.Frame>()
@@ -225,16 +232,20 @@ class Iap2SenderSession(
         val declaresReceiveWifi =
             accessoryDeclaresReceive(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
         val declaresSendWifi = accessoryDeclaresSend(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION)
-        val bmwProbeCandidate =
-            identityText.contains("bmw") && identityText.contains("mgu-50-p") &&
-                declaresReceiveWifi == false && declaresSendWifi == false &&
-                accessoryDeclaresSend(Iap2MessageIds.CARPLAY_START_SESSION) == false
+        val declaresStartSession = accessoryDeclaresSend(Iap2MessageIds.CARPLAY_START_SESSION)
+        val omitsWifiHandoff = declaresReceiveWifi == false && declaresSendWifi == false && declaresStartSession == false
+        val bmwProbeCandidate = identityText.contains("bmw") && identityText.contains("mgu-50-p") && omitsWifiHandoff
         val bmwProbe = bmwProbeCandidate && bmwProbeAttempts.getAndIncrement() < BMW_PROBE_ATTEMPT_LIMIT
+        val isBmwMgu24 =
+            identityParams[1]?.value?.asStringOrEmpty()?.trim().equals("MGU-24-P", ignoreCase = true) &&
+                identityParams[2]?.value?.asStringOrEmpty()?.trim().equals("BMW Group", ignoreCase = true)
+        // MGU-24-P 的普通配置未声明热点应答时，只保留接收窗口。
+        val waitForUnlistedWifiHandoff = bmwProbe || (isBmwMgu24 && omitsWifiHandoff)
         if (bmwProbeCandidate && !bmwProbe) {
             log("EXPERIMENT: BMW 探测已达本次进程上限，跳过试探")
         }
         val bmwEarlyGreeting =
-            identityText.contains("bmw") && identityText.contains("mgu-50-p") &&
+            (isBmwMgu24 || (identityText.contains("bmw") && identityText.contains("mgu-50-p"))) &&
                 eaProtocols.any { (_, name) -> name == "com.bmw.carplay" } &&
                 declaresReceiveWifi == true && declaresSendWifi == true
         if (bmwEarlyGreeting) {
@@ -250,7 +261,7 @@ class Iap2SenderSession(
         // 因此这里只短暂等待：收到 0x6800 就应答 0x6801，2 秒内没等到就直接继续。
         awaitOptionalHid(
             deadline,
-            onBmwWifi = if (bmwProbe || bmwEarlyGreeting) {
+            onBmwWifi = if (waitForUnlistedWifiHandoff || bmwEarlyGreeting) {
                 { frame -> earlyWifi = acceptBmwWifi(frame) }
             } else {
                 null
@@ -269,18 +280,24 @@ class Iap2SenderSession(
             if (earlyWifi != null) {
                 earlyWifi
             } else if (!legacyWifiExchange) {
+                val nextStep = if (waitForUnlistedWifiHandoff) "等待车机热点应答" else "AP 信息由 0x4301 提供"
                 log(
                     "iap2 车机未声明支持 0x5702/0x5703（收=${declaresReceiveWifi ?: "未知"} " +
-                        "发=${declaresSendWifi ?: "未知"}）——跳过旧协议，AP 信息由 0x4301 提供",
+                        "发=${declaresSendWifi ?: "未知"}）——跳过旧协议，$nextStep",
                 )
                 null
             } else {
                 if (bmwProbe) log("EXPERIMENT: BMW 旧协议探测 0x5702（本次进程最多 2 次），等待响应 1.5s")
                 send(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
                 val wifiDeadline = if (bmwProbe) minOf(deadline, System.nanoTime() + 1_500_000_000L) else deadline
+                val wifiWaitStartedAt = System.nanoTime()
                 val wifiConfiguration = expectOrNull(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION, wifiDeadline)
                 if (wifiConfiguration == null) {
-                    log("iap2 0x5703 未在窗口内到达——改走 0x4300/0x4301（新版协议自带 AP 信息）")
+                    val waitedMs = (System.nanoTime() - wifiWaitStartedAt) / 1_000_000L
+                    channel.closeSource?.let { source ->
+                        throw IOException("等待车机热点配置（0x5703）时蓝牙链路结束 source=$source waitMs=$waitedMs")
+                    }
+                    log("iap2 0x5703 未在窗口内到达，链路仍在线，准备发送会话请求 waitMs=$waitedMs")
                     null
                 } else {
                     val parsed = parseWifiConfiguration(wifiConfiguration)
@@ -317,13 +334,13 @@ class Iap2SenderSession(
         )
         // 车机声明里没有 0x4301 就直接跳过等待（Audi 实测每轮白等 10s）：
         // 真 iPhone 对这类车机也不等——AirPlay 端点经 mDNS/网关合成。
-        val declaresStartSession = accessoryDeclaresSend(Iap2MessageIds.CARPLAY_START_SESSION)
         // 没拿到 0x5703（新协议车机）时，0x4301 是**唯一**的 AP 信息来源——窗口给足；
         // 真有 0x5703 的旧协议车机保持 3 秒短窗口（应答都在毫秒级）。
         val startSessionWindow =
             if (wifiFromExchange == null) START_SESSION_WAIT_NEW_PROTOCOL_NANOS else START_SESSION_WAIT_NANOS
         var startSession: Iap2Csm.Frame? = null
-        if (bmwProbe) {
+        val waitStartedAt = if (reportHotspotWait) System.nanoTime() else 0L
+        if (waitForUnlistedWifiHandoff) {
             // 第一版发出 0x4300 后立即结束，漏掉此阶段可能晚到的凭据。
             // 只延长接收窗口，不增加请求；两类回复共用同一个有界 deadline。
             val lateDeadline = minOf(deadline, System.nanoTime() + BMW_PROBE_LATE_WAIT_NANOS)
@@ -348,6 +365,7 @@ class Iap2SenderSession(
                 (startSession == null || parseStartSession(startSession, null).ssid.isEmpty())
             ) {
                 val reason = if (channel.isAlive) "接收窗口结束" else "蓝牙链路已关闭"
+                if (reportHotspotWait) throw hotspotWaitFailure(waitStartedAt, reason)
                 throw IOException("本次未取得车机热点凭据：$reason，0x5703/0x4301 未提供有效 AP 信息")
             }
         } else if (declaresStartSession == false) {
@@ -365,6 +383,14 @@ class Iap2SenderSession(
             if (startSession != null) {
                 parseStartSession(startSession, wifiFromExchange)
             } else {
+                if (wifiFromExchange == null && reportHotspotWait) {
+                    val reason = when {
+                        !channel.isAlive -> "蓝牙链路已关闭"
+                        declaresStartSession == false -> "车机未声明发送启动消息"
+                        else -> "接收窗口已结束"
+                    }
+                    throw hotspotWaitFailure(waitStartedAt, reason)
+                }
                 // 不能断言「该车机不发」：Audi MMI 9310 声明会发、也确实发，只是晚到
                 // 2 分 35 秒（2026-10-18 日志）。措辞必须保留「稍后可能补发」的预期，
                 // 否则排查时会被这句话误导成「这条路对本车不通」。
@@ -722,6 +748,9 @@ class Iap2SenderSession(
             val frame = recvNewFrame(remaining)
             if (frame == null) {
                 if (!channel.isAlive) return null
+                if (Thread.currentThread().isInterrupted) {
+                    throw InterruptedIOException("已取消等待车机响应")
+                }
                 continue
             }
             if (frame.messageId in messageIds) return frame

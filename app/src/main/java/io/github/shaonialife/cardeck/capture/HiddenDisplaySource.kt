@@ -3,6 +3,7 @@ package io.github.shaonialife.cardeck.capture
 import android.content.Context
 import android.view.Surface
 import io.github.shaonialife.cardeck.launcher.VirtualLauncher
+import io.github.shaonialife.cardeck.render.ProjectionArea
 import io.github.shaonialife.cardeck.shizuku.CarInputClient
 import io.github.shaonialife.cardeck.shizuku.ShizukuGate
 
@@ -18,6 +19,8 @@ class HiddenDisplaySource(
     private val context: Context,
     private val log: (String) -> Unit = {},
     private val independentControllerFocus: Boolean = false,
+    private val viewport: ProjectionArea? = null,
+    private val canContinueStartup: ((String) -> Boolean)? = null,
 ) : ScreenSource {
     override val name: String = "隐形屏"
 
@@ -32,6 +35,7 @@ class HiddenDisplaySource(
         densityDpi: Int,
     ): Boolean {
         detach()
+        if (canContinueStartup?.invoke("hidden_source") == false) return false
         // 逐状态诊断：Shizuku「开着」≠ 已授权本应用（服务端授权必须弹窗点一次）
         when (val gate = ShizukuGate.state(context)) {
             ShizukuGate.State.READY -> Unit
@@ -63,6 +67,8 @@ class HiddenDisplaySource(
                 densityDpi,
                 log,
                 independentControllerFocus,
+                viewport,
+                canContinueStartup,
             )
         displayId =
             if (ok) VirtualLauncher.appDisplayId else -1

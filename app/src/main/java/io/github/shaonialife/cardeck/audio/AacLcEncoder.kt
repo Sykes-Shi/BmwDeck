@@ -2,6 +2,7 @@ package io.github.shaonialife.cardeck.audio
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -27,8 +28,9 @@ class AacLcEncoder(
     private val bitRate: Int = 192_000,
     /** 是否给每帧补 7 字节 ADTS 头（见 [AudioTuning.ADTS]）。 */
     private val wrapAdts: Boolean = false,
-    private val encoderName: String,
     private val log: (String) -> Unit,
+    private val encoderName: String? = null,
+    recoverOnTimeout: Boolean = false,
 ) {
     companion object {
         /** AAC-LC 一帧固定 1024 个采样（每声道）。 */
@@ -176,6 +178,8 @@ class AacLcEncoder(
 
     private var codec: MediaCodec? = null
     private val bufferInfo = MediaCodec.BufferInfo()
+    private val timeoutRecovery = if (recoverOnTimeout) AacTimeoutRecovery() else null
+    private var preferSoftware = false
     private var presentationUs = 0L
 
     /** ADTS 剥离只提示一次，避免刷屏。 */
@@ -193,28 +197,84 @@ class AacLcEncoder(
     var started: Boolean = false
         private set
 
+    @Synchronized
     fun start(): Boolean {
         if (started) return true
-        var created: MediaCodec? = null
-        return try {
-            val format = mediaFormat(sampleRate, channels, bitRate)
-            created = MediaCodec.createByCodecName(encoderName)
-            created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            created.start()
-            codec = created
-            presentationUs = 0L
-            started = true
-            log(
-                "AUDIO: AAC-LC 编码器就绪（${sampleRate}Hz ${channels}ch " +
-                    "${bitRate / 1000}kbps，帧=${FRAME_SAMPLES}采样/${inputFrameBytes}B）",
-            )
-            true
+        val format = try {
+            mediaFormat(sampleRate, channels, bitRate)
         } catch (error: Exception) {
-            runCatching { created?.release() }
-            codec = null
-            log("AUDIO: AAC-LC 编码器启动失败 - ${error.message}（本档位放弃）")
-            started = false
-            false
+            log("AUDIO: AAC-LC 编码格式创建失败 - ${error.message}")
+            return false
+        }
+        val software = if (preferSoftware) findSoftwareEncoder(format) else null
+        val candidates = if (software == null) listOf(encoderName) else listOf(software, encoderName).distinct()
+        for (name in candidates) {
+            var created: MediaCodec? = null
+            try {
+                val encoder = if (name == null) MediaCodec.createEncoderByType(MIME) else MediaCodec.createByCodecName(name)
+                created = encoder
+                encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                encoder.start()
+                codec = encoder
+                presentationUs = 0L
+                started = true
+                log("AUDIO: AAC-LC 编码器就绪 name=${encoder.name} rate=$sampleRate channels=$channels")
+                return true
+            } catch (error: Exception) {
+                runCatching { created?.release() }
+                codec = null
+                started = false
+                log("AUDIO: AAC-LC 编码器启动失败 name=${name ?: "default"} error=${error.javaClass.simpleName}")
+            }
+        }
+        return false
+    }
+
+    private fun findSoftwareEncoder(format: MediaFormat): String? =
+        runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
+                info.isEncoder && info.isSoftwareOnly && !info.isAlias &&
+                    info.supportedTypes.any { it.equals(MIME, ignoreCase = true) } &&
+                    runCatching { info.getCapabilitiesForType(MIME).isFormatSupported(format) }.getOrDefault(false)
+            }?.name
+        }.getOrNull()
+
+    /**
+     * 优先重试同一帧。首次恢复后，以成功发包的进展决定是否允许再次重建本机编码器。
+     * 下一包会重新对齐播放时钟，仍属于原车机音频流。
+     */
+    @Synchronized
+    fun encode(
+        pcm: ByteArray,
+        size: Int,
+        isCurrent: () -> Boolean,
+        onRestart: () -> Unit,
+    ): List<ByteArray> {
+        return try {
+            if (size != inputFrameBytes) throw IOException("aac_incomplete_pcm_frame")
+            val recovery = timeoutRecovery ?: return encodeFrame(pcm, size)
+            recovery.encode(
+                isCurrent = isCurrent,
+                restart = {
+                    log("AUDIO: AAC 输入超时，重建本机编码器")
+                    stop()
+                    preferSoftware = true
+                    (isCurrent() && start()).also { if (it) onRestart() }
+                },
+                onSupplemental = { log("AUDIO: AAC 短间隔再次超时，使用补充恢复额度") },
+            ) { encodeFrame(pcm, size) }
+        } catch (error: Exception) {
+            val failure = error as? IOException ?: IOException("aac_codec_operation_failed", error)
+            log("AUDIO: AAC 编码停止 - ${failure.message}")
+            throw failure
+        }
+    }
+
+    /** Count only AAC packets already written to the live receiver stream. */
+    @Synchronized
+    fun notePacketSent(sentAtNanos: Long) {
+        if (started && timeoutRecovery?.notePacketSent(sentAtNanos) == true) {
+            log("AUDIO: AAC 恢复额度已重置（持续发包至少 15 秒且满 300 包）")
         }
     }
 
@@ -224,41 +284,33 @@ class AacLcEncoder(
      * 编码器内部有延迟（首帧通常要喂 1~2 帧才吐第一包），所以返回值可能为空，
      * 调用方按「拿到的帧逐个发包」处理即可。
      */
-    fun encode(
+    private fun encodeFrame(
         pcm: ByteArray,
         size: Int,
     ): List<ByteArray> {
         val encoder = codec ?: throw IOException("aac_encoder_not_started")
         val output = mutableListOf<ByteArray>()
-        try {
-            if (size != inputFrameBytes) throw IOException("aac_incomplete_pcm_frame")
-            AacInputQueue.submit(
-                port =
-                    object : AacInputPort {
-                        override fun dequeueInput(timeoutUs: Long): Int = encoder.dequeueInputBuffer(timeoutUs)
+        AacInputQueue.submit(
+            port =
+                object : AacInputPort {
+                    override fun dequeueInput(timeoutUs: Long): Int = encoder.dequeueInputBuffer(timeoutUs)
 
-                        override fun inputBuffer(index: Int): ByteBuffer? = encoder.getInputBuffer(index)
+                    override fun inputBuffer(index: Int): ByteBuffer? = encoder.getInputBuffer(index)
 
-                        override fun queueInput(index: Int, size: Int, presentationUs: Long) {
-                            encoder.queueInputBuffer(index, 0, size, presentationUs, 0)
-                        }
+                    override fun queueInput(index: Int, size: Int, presentationUs: Long) {
+                        encoder.queueInputBuffer(index, 0, size, presentationUs, 0)
+                    }
 
-                        override fun drainOutput(deadlineNanos: Long) {
-                            drain(encoder, output, deadlineNanos)
-                        }
-                    },
-                pcm = pcm,
-                size = size,
-                presentationUs = presentationUs,
-            )
-            presentationUs += FRAME_SAMPLES * 1_000_000L / sampleRate
-            drain(encoder, output)
-        } catch (error: Exception) {
-            val failure = error as? IOException ?: IOException("aac_codec_operation_failed", error)
-            log("AUDIO: AAC 编码停止 - ${failure.message}")
-            // AudioSender 的现有 catch/finally 负责停止采集和恢复音量；不能吞错后跳过本帧。
-            throw failure
-        }
+                    override fun drainOutput(deadlineNanos: Long) {
+                        drain(encoder, output, deadlineNanos)
+                    }
+                },
+            pcm = pcm,
+            size = size,
+            presentationUs = presentationUs,
+        )
+        presentationUs += FRAME_SAMPLES * 1_000_000L / sampleRate
+        drain(encoder, output)
         return output
     }
 
@@ -269,7 +321,7 @@ class AacLcEncoder(
     ) {
         while (true) {
             if (deadlineNanos != null && deadlineNanos - System.nanoTime() <= 0) {
-                throw IOException("aac_input_timeout")
+                throw AacInputTimeout()
             }
             val index = encoder.dequeueOutputBuffer(bufferInfo, 0)
             when {
@@ -338,7 +390,9 @@ class AacLcEncoder(
     /** 组 7 字节 ADTS 头（无 CRC）：MPEG-4 / LC / 对应采样率与声道。 */
     private fun buildAdts(raw: ByteArray): ByteArray = adtsHeader(raw.size, sampleRate, channels) + raw
 
+    @Synchronized
     fun stop() {
+        timeoutRecovery?.clearPacketProgress()
         val encoder = codec ?: return
         codec = null
         started = false

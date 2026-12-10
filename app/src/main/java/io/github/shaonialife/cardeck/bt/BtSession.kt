@@ -1,6 +1,7 @@
 package io.github.shaonialife.cardeck.bt
 
 import android.content.Context
+import io.github.shaonialife.cardeck.SessionController
 import io.github.shaonialife.cardeck.iap2.Iap2SenderSession
 import io.github.shaonialife.cardeck.transport.Iap2LinkChannel
 import io.github.shaonialife.cardeck.util.DeviceIdentity
@@ -18,6 +19,7 @@ internal fun Iap2LinkChannel.runSenderSession(
     onWifiCredentials: (Iap2SenderSession.WifiConfiguration) -> Unit,
     onEndpointUpdate: (Iap2SenderSession.CarPlayEndpoint) -> Unit,
     peerAddress: String?,
+    acceptsEvent: () -> Boolean = { true },
 ) {
     val session =
         Iap2SenderSession(
@@ -25,12 +27,14 @@ internal fun Iap2LinkChannel.runSenderSession(
             { line -> log(line) },
             resolveBluetoothMac(context, log),
             DeviceIdentity.deviceName(context),
-            onWifiCredentials,
-            { update -> onEndpointUpdate(update.copy(bluetoothPeerAddress = peerAddress)) },
+            { wifi -> if (acceptsEvent()) onWifiCredentials(wifi) },
+            { update -> if (acceptsEvent()) onEndpointUpdate(update.copy(bluetoothPeerAddress = peerAddress)) },
             // MFi 挑战长度按车机身份持久化（省掉 20B 静默 6 秒的试探）
             context.applicationContext,
+            reportHotspotWait = SessionController.profileForConnectedPeer(peerAddress)?.useGt5Id9Fixes == true,
         )
     val endpoint = session.run(timeoutMillis)
+    if (!acceptsEvent()) return
     onEndpoint(endpoint.copy(bluetoothPeerAddress = peerAddress))
     // Phase 2 过渡：保持控制通道存活记录配件消息；AirPlay 配对由 onEndpoint 回调发起
     session.pumpIncomingForever()

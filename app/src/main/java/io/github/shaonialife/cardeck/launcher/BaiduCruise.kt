@@ -19,6 +19,9 @@ internal fun mapPackagePlacement(display: Int, dump: String, packageName: String
 internal fun phoneBaiduInForeground(dump: String): Boolean =
     placementOnDisplay(0, dump, BaiduCruise.PHONE_PACKAGE).activity != null
 
+internal fun phoneBaiduAutoActivity(dump: String): BaiduMapActivity? =
+    placementOnDisplay(0, dump, BaiduCruise.PACKAGE).activity
+
 private fun placementOnDisplay(display: Int, dump: String, packageName: String): BaiduMapPlacement {
     var onTarget = false
     var sawTop = false

@@ -16,5 +16,15 @@
     <string name="samsung_data_settings_path">请在系统设置中打开「连接 → 流量监控 → 联网管理」。</string>
     <string name="accessibility_description">镜像模式：把车机触摸手势注入手机屏幕，不读取屏幕内容</string>
     <string name="car_map_ready">已安装。中控首页使用这款地图。</string>
-    <string name="car_map_install">请在运行 BmwDeck 的手机上安装或启用百度地图汽车版，然后重新打开中控首页。</string>
+    <string name="car_map_wait">等待所选地图显示\n可从 BmwDeck 设置更换中控地图</string>
+    <string name="car_map_install">请安装或启用已选地图，或在 BmwDeck 设置的「中控地图」中选择其他应用。</string>
+    <string name="gt5_audio_recovery">恢复声音</string>
+    <string name="gt5_audio_recovery_hint">请停车后操作。确认音乐正在播放但车内无声，再点「恢复声音」。如正在通话，请等通话结束。</string>
+    <string name="phone_compat_profiles">车机、手机与音频模式</string>
+    <string name="phone_compat_profiles_universal">车机、手机与音频模式 · 通用适配</string>
+    <string name="connection_car_audio_on">车机侧声音 · 开启</string>
+    <string name="connection_car_audio_off">车机侧声音 · 关闭</string>
+    <string name="gt5_phone_audio_sending">手机音频 · 发送中</string>
+    <string name="gt5_phone_audio_not_sending">手机音频 · 未发送</string>
+    <string name="gt5_main_audio_hint">车机请求借用主音频。若车内无声，请停车查看车机当前音源。</string>
 </resources>
