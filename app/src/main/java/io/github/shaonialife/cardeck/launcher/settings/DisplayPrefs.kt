@@ -1,5 +1,6 @@
 package io.github.shaonialife.cardeck.launcher.settings
 
+import io.github.shaonialife.cardeck.render.CarPictures
 import android.content.Context
 
 /**
@@ -31,7 +32,9 @@ object DisplayPrefs {
     private const val KEY_MOVE_THROTTLE = "move_throttle_ms"
 
     /** 流分辨率缩放百分比（30–160，步进 5；默认 100）。 */
-    fun scalePercent(context: Context): Int =
+    fun scalePercent(context: Context): Int = CarPictures.currentPreference(context)?.scale ?: baseScale(context)
+
+    internal fun baseScale(context: Context): Int =
         context
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getInt(KEY_SCALE, SCALE_DEFAULT)
@@ -41,6 +44,7 @@ object DisplayPrefs {
         context: Context,
         percent: Int,
     ) {
+        if (CarPictures.setScale(context, percent.coerceIn(SCALE_MIN, SCALE_MAX))) return
         context
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -49,7 +53,9 @@ object DisplayPrefs {
     }
 
     /** 目标帧率（30/60；驱动合成器出帧节奏，运行中切换实时生效）。 */
-    fun fps(context: Context): Int =
+    fun fps(context: Context): Int = CarPictures.currentPreference(context)?.fps ?: baseFps(context)
+
+    internal fun baseFps(context: Context): Int =
         context
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getInt(KEY_FPS, FPS_DEFAULT)
@@ -58,6 +64,7 @@ object DisplayPrefs {
         context: Context,
         fps: Int,
     ) {
+        if (CarPictures.setLiveFps(context, if (fps >= 60) 60 else 30)) return
         context
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()

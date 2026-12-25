@@ -178,9 +178,15 @@ class AacLcEncoder(
 
     private var codec: MediaCodec? = null
     private val bufferInfo = MediaCodec.BufferInfo()
-    private val timeoutRecovery = if (recoverOnTimeout) AacTimeoutRecovery() else null
+    // SessionController enables timeout recovery only for GT5 + ID9 on an accepted AAC stream.
+    private val timeoutRecovery = if (recoverOnTimeout) {
+        AacTimeoutRecovery(AacTimeoutRecovery.SupplementalWindow.GT5_ID9)
+    } else {
+        null
+    }
     private var preferSoftware = false
     private var presentationUs = 0L
+    private var lateSlotsQueued = 0L
 
     /** ADTS 剥离只提示一次，避免刷屏。 */
     private var adtsStripped = false
@@ -261,8 +267,9 @@ class AacLcEncoder(
                     preferSoftware = true
                     (isCurrent() && start()).also { if (it) onRestart() }
                 },
-                onSupplemental = { log("AUDIO: AAC 短间隔再次超时，使用补充恢复额度") },
-            ) { encodeFrame(pcm, size) }
+                onSupplemental = { log("AUDIO: AAC 短间隔再次超时，使用补充恢复额度（GT5+ID9 持续发包至少 1.5 秒且满 64 包）") },
+                onDecision = log,
+            ) { encodeFrame(pcm, size, isCurrent) }
         } catch (error: Exception) {
             val failure = error as? IOException ?: IOException("aac_codec_operation_failed", error)
             log("AUDIO: AAC 编码停止 - ${failure.message}")
@@ -287,10 +294,11 @@ class AacLcEncoder(
     private fun encodeFrame(
         pcm: ByteArray,
         size: Int,
+        lateSlotCurrent: (() -> Boolean)? = null,
     ): List<ByteArray> {
         val encoder = codec ?: throw IOException("aac_encoder_not_started")
         val output = mutableListOf<ByteArray>()
-        AacInputQueue.submit(
+        val lateSlot = AacInputQueue.submit(
             port =
                 object : AacInputPort {
                     override fun dequeueInput(timeoutUs: Long): Int = encoder.dequeueInputBuffer(timeoutUs)
@@ -308,8 +316,18 @@ class AacLcEncoder(
             pcm = pcm,
             size = size,
             presentationUs = presentationUs,
+            lateSlotCurrent = lateSlotCurrent,
         )
         presentationUs += FRAME_SAMPLES * 1_000_000L / sampleRate
+        if (lateSlot != null) {
+            lateSlotsQueued++
+            if (lateSlot.rechecked || lateSlotsQueued <= 3L || lateSlotsQueued % 16L == 0L) {
+                log(
+                    "AUDIO: AAC 迟到输入槽已提交 elapsedUs=${lateSlot.elapsedUs} attempts=${lateSlot.attempts} " +
+                        "queuedCount=$lateSlotsQueued rechecked=${lateSlot.rechecked}",
+                )
+            }
+        }
         drain(encoder, output)
         return output
     }

@@ -42,6 +42,10 @@ internal class PcmCaptureStats(private val windowMs: Long = 5_000L) {
     private var startedAt: Long? = null
     private var start = 0L
     private var lastReadAt: Long? = null
+    private var lastSignalAt: Long? = null
+
+    @Synchronized
+    fun signalAgeMs(now: Long): Long? = lastSignalAt?.let { (now - it).coerceAtLeast(0) }
     private var windowLastReadAt: Long? = null
     private var readCalls = 0L
     private var pcmReads = 0L
@@ -64,6 +68,7 @@ internal class PcmCaptureStats(private val windowMs: Long = 5_000L) {
         runId++
         startedAt = nowElapsedMs
         lastReadAt = null
+        lastSignalAt = null
         latestComplete = null
         previousComplete = null
         clearWindow(nowElapsedMs)
@@ -86,6 +91,7 @@ internal class PcmCaptureStats(private val windowMs: Long = 5_000L) {
                 if (bytesRead < expectedBytes) shortReads++
                 lastReadAt = nowElapsedMs
                 windowLastReadAt = nowElapsedMs
+                val before = nonZeroValues
                 var index = 0
                 while (index + 1 < bytesRead) {
                     val value = ((pcm[index + 1].toInt() and 0xFF) shl 8) or (pcm[index].toInt() and 0xFF)
@@ -94,6 +100,7 @@ internal class PcmCaptureStats(private val windowMs: Long = 5_000L) {
                     if (magnitude != 0) nonZeroValues++
                     index += 2
                 }
+                if (nonZeroValues > before) lastSignalAt = nowElapsedMs
             }
         }
         if (nowElapsedMs - start < windowMs) return null

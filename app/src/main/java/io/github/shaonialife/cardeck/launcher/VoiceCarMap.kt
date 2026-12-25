@@ -209,7 +209,7 @@ internal object VoiceCarMap {
             var lastWake = 0L
             var announced = false
             while (VirtualLauncher.isCurrentSession(generation)) {
-                if (!VirtualLauncher.isMapPackage(BaiduCruise.PACKAGE) || power?.isInteractive == false) {
+                if (!VirtualLauncher.isMapPackage(BaiduCruise.PACKAGE) || VirtualLauncher.outputSuspended || power?.isInteractive == false) {
                     wasShown = false
                     SystemClock.sleep(1800)
                     continue
@@ -224,6 +224,7 @@ internal object VoiceCarMap {
                 val phoneTasks = phoneVoiceMapTasks(before.orEmpty(), user)
                 val priorHomes = readPhoneVoiceMapScenes(phoneTasks).filterValues { it == PhoneVoiceMapScene.HOME }.keys
                 val hint = waitForWakeHint(began)
+                if (VirtualLauncher.outputSuspended) continue
                 if (!VirtualLauncher.isCurrentSession(generation)) break
                 val sampledAt = System.currentTimeMillis()
                 val state = Shell.exec(PHONE_WAKE, 3000)
@@ -287,7 +288,7 @@ internal object VoiceCarMap {
         follow(context, request, live, log, requireGuidance = false)
 
     private fun follow(context: Context, request: Request, live: () -> Boolean, log: (String) -> Unit, requireGuidance: Boolean) {
-        fun current() = latest.get() == request.sequence && live() && VirtualLauncher.isCurrentSession(request.generation) &&
+        fun current() = !VirtualLauncher.outputSuspended && latest.get() == request.sequence && live() && VirtualLauncher.isCurrentSession(request.generation) &&
             VirtualLauncher.mapDisplayId == request.display && VirtualLauncher.presentationRevision() == request.scene &&
             VirtualLauncher.navigationRevision() == request.navigation && VirtualLauncher.isMapPackage(BaiduCruise.PACKAGE)
         var observed: Int? = null

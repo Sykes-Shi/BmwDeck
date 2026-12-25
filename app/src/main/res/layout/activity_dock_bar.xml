@@ -17,7 +17,8 @@
         android:importantForAccessibility="no"
         android:scaleType="fitXY" />
 
-    <View
+    <io.github.shaonialife.cardeck.launcher.DockGlassView
+        android:importantForAccessibility="no"
         android:id="@+id/dockScrim"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
@@ -27,10 +28,10 @@
         android:layout_height="match_parent"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:paddingLeft="2.29dp"
-        android:paddingRight="3.81dp"
-        android:paddingTop="1.52dp"
-        android:paddingBottom="1.52dp">
+        android:paddingStart="6.10dp"
+        android:paddingEnd="8.40dp"
+        android:paddingTop="3.05dp"
+        android:paddingBottom="3.05dp">
 
         <ImageView
             android:id="@+id/dockHome"
@@ -43,11 +44,12 @@
             android:src="@drawable/ic_dock_home" />
 
         <View
+            android:id="@+id/dockDivider"
             android:layout_width="0.38dp"
             android:layout_height="match_parent"
             android:layout_marginLeft="2.29dp"
-            android:layout_marginTop="2.29dp"
-            android:layout_marginBottom="2.29dp"
+            android:layout_marginTop="6.10dp"
+            android:layout_marginBottom="6.10dp"
             android:background="#3A3A3C" />
 
         <ImageView

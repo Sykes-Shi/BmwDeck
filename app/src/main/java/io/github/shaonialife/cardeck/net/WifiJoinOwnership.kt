@@ -27,6 +27,7 @@ internal class WifiJoinOwnership {
 
     private var epoch: Epoch? = null
     private var flight: Flight? = null
+    private var forbiddenRecoveryUsed = false
     private var lostRequestSsid: String? = null
     private val routeChoices = mutableMapOf<String, RouteChoice>()
 
@@ -82,6 +83,14 @@ internal class WifiJoinOwnership {
         return Flight(expected, ssid).let { flight = it; Claim(it, true) }
     }
 
+    /** 每次用户启动最多一次。把预算与入网占位一起领取，不抢占正在处理的 0x5703。 */
+    @Synchronized
+    fun claimForbiddenRecovery(expected: Epoch, ssid: String): Flight? {
+        if (epoch !== expected || forbiddenRecoveryUsed || flight != null || ssid.isBlank()) return null
+        forbiddenRecoveryUsed = true
+        return Flight(expected, ssid).also { flight = it }
+    }
+
     @Synchronized
     fun complete(expected: Flight, success: Boolean) {
         if (epoch !== expected.epoch || flight !== expected) return
@@ -95,6 +104,7 @@ internal class WifiJoinOwnership {
     @Synchronized
     fun cancel() {
         epoch = null
+        forbiddenRecoveryUsed = false
         lostRequestSsid = null
         routeChoices.clear()
         val previous = flight

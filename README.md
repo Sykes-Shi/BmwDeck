@@ -6,7 +6,7 @@ BmwDeck is an experimental Android project based on [CarDeck](https://github.com
 
 ## 新手入口
 
-- [V64 阶段更新](CHANGELOG.md#v64--连接通用适配与启动恢复) · [首次连接教程](docs/QUICKSTART.md) · [V61 历史发布说明](https://github.com/Sykes-Shi/BmwDeck/releases/tag/v61-compat-source)
+- [V70 阶段更新](CHANGELOG.md#v70--中控侧栏与音频诊断) · [首次连接教程](docs/QUICKSTART.md) · [V61 历史发布说明](https://github.com/Sykes-Shi/BmwDeck/releases/tag/v61-compat-source)
 - 初次体验可按下方「从源码构建」生成手机端应用。
 - GitHub 现提供源码和版本说明。V46、V47 的历史安装包已撤下，仍可查阅 [V47 版本说明](https://github.com/Sykes-Shi/BmwDeck/releases/tag/v47-public-preview)和 [V55 手机界面更新说明](https://github.com/Sykes-Shi/BmwDeck/releases/tag/v55-update-notes)。
 
@@ -21,7 +21,7 @@ BmwDeck is an experimental Android project based on [CarDeck](https://github.com
 
 ## 项目状态
 
-当前主分支提供 **V64 中控兼容版**源码（`0.1.13-v64-compat.205`，versionCode 205）。两种构建配置均生成兼容版。连接和音频的专项调整已做单元测试，相关车机和手机组合仍在停车复测。请在停车时完成首次配置。[V61 历史源码](https://github.com/Sykes-Shi/BmwDeck/tree/v61-compat-source) · [免责声明](DISCLAIMER.md)
+当前主分支提供 **V70 中控兼容版**源码（`0.1.13-v70-compat.218`，versionCode 218）。两种构建配置均生成兼容版。连接和音频的专项调整已做单元测试，相关车机和手机组合仍在停车复测。请在停车时完成首次配置。[V61 历史源码](https://github.com/Sykes-Shi/BmwDeck/tree/v61-compat-source) · [免责声明](DISCLAIMER.md)
 
 仪表导航测试版作为独立版本开发，使用不同的应用 ID；其源码见 [cluster-test 分支](https://github.com/Sykes-Shi/BmwDeck/tree/cluster-test)，相关功能仍在实验与验证中。两版应分别安装授权，使用时一次只运行并连接其中一版。
 
@@ -30,6 +30,7 @@ BmwDeck is an experimental Android project based on [CarDeck](https://github.com
 ## 主要功能与优化
 
 - 选定已配对车机后，可在手机「偏好 → 车机、手机与音频模式」为每组车机和手机保存声音设置。默认自动协商，也可手动选 PCM 或 AAC，并指定首选格式不可用时是否尝试其他格式。下次连接生效。
+- 中控桌面可在小组件、地图和音乐首页、应用列表三页之间切换。手机端的「桌面横屏预览」可查看布局和调整主题。
 - 手机连接页显示蓝牙、车机热点、邀请、投屏会话和首帧的进度。再次上车时可查看卡在哪一步。「诊断 → 车端定位观测」显示有效定位的到达时间与更新间隔，地图沿用原定位来源。
 - 在「中控地图」选择已安装的地图应用，默认使用百度地图汽车版。「回家」「去公司」继续使用百度地图汽车版中保存的地址。手机上的地图可独立导航。
 - 增加旋钮、方向盘及车机快捷键相关的输入处理、诊断和校准功能；具体可用按键取决于车机上报的信号。
@@ -44,6 +45,8 @@ BmwDeck is an experimental Android project based on [CarDeck](https://github.com
 
 在线歌词是可选功能。开启后，在需要查询时会向 LRCLIB、网易云音乐公开曲库发送歌名和歌手；专辑与时长用于本地匹配。网络重试选项可在应用中设置。
 
+添加天气小组件后，可在手机上选择城市。搜索时会将输入的城市名发给 Open-Meteo，更新天气时使用所选城市的中心坐标。地名来自 GeoNames，免费天气接口用于非商业用途。[Open-Meteo 使用条款](https://open-meteo.com/en/terms)
+
 ## 从源码构建
 
 需要 JDK 17、Android SDK 及 API 34 平台。项目提供 Gradle Wrapper（8.10.2），首次构建需要下载 Gradle 和依赖。
@@ -56,9 +59,9 @@ BmwDeck is an experimental Android project based on [CarDeck](https://github.com
 gradlew.bat :app:assembleDebug
 ```
 
-构建完成后，可将本机生成的 `app/build/outputs/apk/debug/app-debug.apk` 安装到 Android 手机。开发构建的版本名为 `0.1.13-v64-compat.205-dev`，应用 ID 为 `io.github.shaonialife.cardeck.bmwprobe.compat.dev`。首次使用需单独授予 Shizuku 权限，一次只连接其中一个应用。
+构建完成后，可将本机生成的 `app/build/outputs/apk/debug/app-debug.apk` 安装到 Android 手机。开发构建的版本名为 `0.1.13-v70-compat.218-dev`，应用 ID 为 `io.github.shaonialife.cardeck.bmwprobe.compat.dev`。首次使用需单独授予 Shizuku 权限，一次只连接其中一个应用。
 
-`release` 构建的应用 ID 为 `io.github.shaonialife.cardeck.bmwprobe.compat`，版本为 `0.1.13-v64-compat.205`（versionCode 205）。Gradle 通过环境变量 `CARDECK_RELEASE_STORE`、`CARDECK_RELEASE_PASSWORD` 读取仓库外的 PKCS12 签名文件与口令，alias 为 `cardeck-bmw`。省略这些配置会生成未签名产物。要覆盖手机上已有的同包名应用，签名须与原安装一致。
+`release` 构建的应用 ID 为 `io.github.shaonialife.cardeck.bmwprobe.compat`，版本为 `0.1.13-v70-compat.218`（versionCode 218）。Gradle 通过环境变量 `CARDECK_RELEASE_STORE`、`CARDECK_RELEASE_PASSWORD` 读取仓库外的 PKCS12 签名文件与口令，alias 为 `cardeck-bmw`。省略这些配置会生成未签名产物。要覆盖手机上已有的同包名应用，签名须与原安装一致。
 
 ## 致谢与许可
 

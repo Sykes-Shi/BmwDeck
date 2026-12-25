@@ -24,6 +24,7 @@ internal class SystemAudioCapture private constructor(
     private val sampleRate: Int,
     private val log: (String) -> Unit,
     private val isCurrent: () -> Boolean,
+    private val released: CountDownLatch?,
 ) {
     companion object {
         private const val OPEN_TIMEOUT_MS = 5_000L
@@ -34,6 +35,7 @@ internal class SystemAudioCapture private constructor(
             sampleRate: Int,
             log: (String) -> Unit,
             isCurrent: () -> Boolean = { true },
+            released: CountDownLatch? = null,
         ): SystemAudioCapture? {
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 log("AUDIO: system_output failure=main_thread")
@@ -44,7 +46,7 @@ internal class SystemAudioCapture private constructor(
                 log("AUDIO: system_output failure=shizuku_not_connected")
                 return null
             }
-            val capture = SystemAudioCapture(service, sampleRate, log, isCurrent)
+            val capture = SystemAudioCapture(service, sampleRate, log, isCurrent, released)
             if (!gate.acquire(capture)) {
                 log("AUDIO: system_output failure=previous_capture_busy")
                 return null
@@ -106,6 +108,13 @@ internal class SystemAudioCapture private constructor(
     }
 
     val isOpen: Boolean get() = ready && isCurrentAndOpen()
+    // Only the capture thread consumes this. A cancellation or a dead service is not a pipe failure.
+    var readFailure: String? = null
+        private set
+
+    private fun noteReadFailure(reason: String) {
+        if (released != null && isOpen && remoteBinder.isBinderAlive) readFailure = reason
+    }
 
     fun diagnosticFields(): String =
         "pipeOpen=$isOpen pipeReadCalls=${pipeReadCalls.get()} pipeBytes=${pipeBytes.get()} pipeScope=pcm_only"
@@ -194,6 +203,7 @@ internal class SystemAudioCapture private constructor(
                 },
             ).also { if (it < 0) close() }
         } catch (_: Exception) {
+            noteReadFailure("pipe_read_failed")
             if (!closed.get()) log("AUDIO: system_output failure=pipe_read_failed")
             close()
             -1
@@ -235,6 +245,7 @@ internal class SystemAudioCapture private constructor(
                             SystemAudioFailureReason.fromPipeError(error.message)
                         }
                     }
+                    noteReadFailure(remoteError)
                     log("AUDIO: system_output failure=$remoteError")
                     return -1
                 }
@@ -289,6 +300,6 @@ internal class SystemAudioCapture private constructor(
                 false
             }
         }
-        if (release) gate.release(this)
+        if (release && gate.release(this)) released?.countDown()
     }
 }

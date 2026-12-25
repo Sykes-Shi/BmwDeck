@@ -109,21 +109,38 @@ class WifiCarPlayConnector(
         }
     }
 
-    /** 后台读取；不记录 SSID/地址。系统隐藏 SSID 且可见多条 Wi-Fi 时不猜测。 */
-    fun connectedNetwork(expectedSsid: String, confirmedSystemSsid: String?, allowSystemWifi: Boolean): Network? = runCatching {
-        @Suppress("DEPRECATION")
-        val candidates = connectivityManager.allNetworks.mapNotNull { network ->
+    @Suppress("DEPRECATION")
+    private fun wifiCandidates(forMismatch: Boolean = false): List<ConnectedWifiSelection.Candidate<Network>> =
+        connectivityManager.allNetworks.mapNotNull { network ->
             val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return@mapNotNull null
             if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return@mapNotNull null
             if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
                 !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             ) return@mapNotNull null
             val raw = (capabilities.transportInfo as? WifiInfo)?.ssid
-            val ssid = raw?.removeSurrounding("\"")?.takeUnless { it.isBlank() || it == "<unknown ssid>" }
+            // WifiInfo 只有带引号的 UTF-8 名称可直接比对；原始十六进制不能当作异网证据。
+            val ssid = raw?.takeIf { !forMismatch || it.length >= 2 && it.startsWith('"') && it.endsWith('"') }
+                ?.removeSurrounding("\"")?.takeUnless { it.isBlank() || it.equals("<unknown ssid>", true) }
             ConnectedWifiSelection.Candidate(network, ssid, capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
         }
-        ConnectedWifiSelection.select(expectedSsid, confirmedSystemSsid, candidates, allowSystemWifi)
+
+    /** 后台读取；不记录 SSID/地址。系统隐藏 SSID 且可见多条 Wi-Fi 时不猜测。 */
+    fun connectedNetwork(expectedSsid: String, confirmedSystemSsid: String?, allowSystemWifi: Boolean): Network? = runCatching {
+        ConnectedWifiSelection.select(expectedSsid, confirmedSystemSsid, wifiCandidates(), allowSystemWifi)
     }.getOrNull()
+
+    internal fun confirmedMismatch(expected: String, bound: Network, systemSsid: () -> String?): Boolean = runCatching {
+        if (currentNetwork != bound || connectivityManager.boundNetworkForProcess != bound) return false
+        val before = wifiCandidates(forMismatch = true)
+        var usedShell = false
+        val mismatch = ConnectedWifiSelection.confirmedMismatch(expected, bound, before) {
+            usedShell = true
+            systemSsid()
+        }
+        // 查询期间可能发生网络切换或多网并存，丢弃跨网络快照。
+        mismatch && (!usedShell || before == wifiCandidates(forMismatch = true)) &&
+            currentNetwork == bound && connectivityManager.boundNetworkForProcess == bound
+    }.getOrDefault(false)
 
     /** A shared association is a usable fast path when the phone already has a separate uplink.
      * If the platform hides the VPN underlay, ambiguous Wi-Fi still goes through the local-only request. */
@@ -347,30 +364,18 @@ class WifiCarPlayConnector(
     ): WifiNetworkSpecifier? {
         return try {
             val builder = WifiNetworkSpecifier.Builder().setSsid(ssid)
-            when (securityType) {
-                // 开放热点：无密码
-                0 -> Unit
-                // WEP：WifiNetworkSpecifier 无对应 API（现代车机不再使用）
-                1 -> return null
-                // WPA/WPA2 与 WPA3 过渡模式：过渡模式 AP 同时接受 WPA2-PSK
-                2, 3 -> {
-                    if (passphrase.isEmpty()) return null
+            when (CarWifiSecurity.resolve(securityType, passphrase)) {
+                CarWifiSecurity.OPEN -> Unit
+                CarWifiSecurity.WPA2 -> {
+                    if (securityType == 0) log("WiFi: 开放标记与车机凭据冲突，按 WPA2 请求专用连接")
                     builder.setWpa2Passphrase(passphrase)
                 }
-                // WPA3 仅
-                4 -> {
-                    if (passphrase.isEmpty()) return null
-                    builder.setWpa3Passphrase(passphrase)
-                }
-                // 未知类型：按有密码的 WPA2 尝试（比直接放弃更可能成功）
-                else -> {
-                    if (passphrase.isEmpty()) return null
-                    builder.setWpa2Passphrase(passphrase)
-                }
+                CarWifiSecurity.WPA3 -> builder.setWpa3Passphrase(passphrase)
+                CarWifiSecurity.UNSUPPORTED -> return null
             }
             builder.build()
         } catch (error: Exception) {
-            log("WiFi: 构造应用专属网络参数失败（${error.message}）")
+            log("WiFi: 构造应用专属网络参数失败（${error.javaClass.simpleName}）")
             null
         }
     }

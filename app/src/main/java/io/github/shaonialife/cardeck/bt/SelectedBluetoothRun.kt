@@ -1,7 +1,7 @@
 package io.github.shaonialife.cardeck.bt
 
 /** Shared only by the secure listener and dialler started for this explicitly selected vehicle. */
-internal class UniversalBluetoothRun(
+internal class SelectedBluetoothRun(
     private val address: String,
     private val isCurrent: () -> Boolean,
 ) {

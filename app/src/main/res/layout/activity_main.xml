@@ -228,6 +228,31 @@
                                     android:textSize="13sp"
                                     android:visibility="gone" />
                                 <TextView
+                                    android:id="@+id/audioHealth"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="8dp"
+                                    android:textColor="@color/phone_hero_muted"
+                                    android:textSize="13sp"
+                                    android:visibility="gone" />
+                                <TextView
+                                    android:id="@+id/btnAudioMark"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:minHeight="48dp"
+                                    android:layout_marginTop="8dp"
+                                    android:gravity="center"
+                                    android:paddingHorizontal="20dp"
+                                    android:background="@drawable/bg_icon_tile"
+                                    android:backgroundTint="@color/phone_hero_plate"
+                                    android:textColor="@color/phone_hero_ink"
+                                    android:textSize="14sp"
+                                    android:textStyle="bold"
+                                    android:text="@string/audio_mark_action"
+                                    android:clickable="true"
+                                    android:focusable="true"
+                                    android:visibility="gone" />
+                                <TextView
                                     android:id="@+id/btnResidualCleanup"
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
@@ -412,6 +437,59 @@
                                         android:layout_marginTop="3dp" />
                                 </LinearLayout>
                             </LinearLayout>
+                            <TextView
+                                android:id="@+id/btnCarPicture"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:minHeight="54dp"
+                                android:layout_marginTop="12dp"
+                                android:gravity="center_vertical"
+                                android:paddingHorizontal="16dp"
+                                android:paddingVertical="10dp"
+                                android:background="@drawable/phone_card_action"
+                                android:textColor="@color/phone_ink"
+                                android:textStyle="bold"
+                                android:textSize="16sp"
+                                android:text="@string/car_picture_action"
+                                app:drawableEndCompat="@drawable/ic_chev_right"
+                                app:drawableTint="@color/phone_muted"
+                                android:clickable="true"
+                                android:focusable="true" />
+                            <TextView
+                                android:id="@+id/btnDeskPreview"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:minHeight="54dp"
+                                android:layout_marginTop="12dp"
+                                android:gravity="center_vertical"
+                                android:paddingHorizontal="16dp"
+                                android:paddingVertical="10dp"
+                                android:background="@drawable/phone_card_action"
+                                android:textColor="@color/phone_ink"
+                                android:textStyle="bold"
+                                android:textSize="16sp"
+                                android:text="@string/desk_preview"
+                                app:drawableEndCompat="@drawable/ic_chev_right"
+                                app:drawableTint="@color/phone_muted"
+                                android:clickable="true"
+                                android:focusable="true" />
+                            <TextView
+                                android:id="@+id/btnVerifiedWlan"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:minHeight="54dp"
+                                android:layout_marginTop="12dp"
+                                android:gravity="center_vertical"
+                                android:paddingHorizontal="16dp"
+                                android:paddingVertical="10dp"
+                                android:background="@drawable/phone_card_action"
+                                android:textColor="@color/phone_ink"
+                                android:textStyle="bold"
+                                android:textSize="16sp"
+                                app:drawableEndCompat="@drawable/ic_chev_right"
+                                app:drawableTint="@color/phone_muted"
+                                android:clickable="true"
+                                android:focusable="true" />
                             <LinearLayout
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
@@ -910,6 +988,7 @@
                                     android:textStyle="bold"
                                     android:minHeight="48dp" />
                             </LinearLayout>
+                            <include layout="@layout/phone_widgets_row" />
                         </LinearLayout>
                         <LinearLayout
                             android:layout_width="match_parent"

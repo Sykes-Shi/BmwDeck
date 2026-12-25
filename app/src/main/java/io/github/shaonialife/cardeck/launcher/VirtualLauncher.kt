@@ -1,5 +1,6 @@
 package io.github.shaonialife.cardeck.launcher
 
+import io.github.shaonialife.cardeck.render.CarPictures
 import io.github.shaonialife.cardeck.render.ProjectionArea
 import io.github.shaonialife.cardeck.media.NetEaseCarEdition
 
@@ -62,6 +63,8 @@ object VirtualLauncher {
     ) {
         @Volatile var navigationRevision = 0L
         @Volatile var baiduAutoTile = false
+        // A change of rail width may recreate GridActivity. Keep the chosen page for this car session.
+        @Volatile var widgetPage = false
         // The default Baidu-only path starts with a new, empty display.
         var backdropForMap: String? = mapPackage.takeIf { it == BaiduCruise.PACKAGE }
         val dashboardMapRequests = DashboardMapRequests()
@@ -156,7 +159,7 @@ object VirtualLauncher {
 
     const val DASH_SPLIT_MAX_FRACTION = 0.8f
 
-    private const val PREF_KEY_DASH_SPLIT = "dashSplitFraction"
+    internal const val PREF_KEY_DASH_SPLIT = "dashSplitFraction"
 
     fun clampDashSplitFraction(fraction: Float): Float = fraction.coerceIn(DASH_SPLIT_MIN_FRACTION, DASH_SPLIT_MAX_FRACTION)
 
@@ -293,7 +296,7 @@ object VirtualLauncher {
     var mapDisplayId: Int = -1
         private set
 
-    /** 仪表盘↔桌面滑动进度（0=tile 原位，1=完全滑出）：滑动期间抑制 tile 事件注入。 */
+    /** 组件页为 -1，分屏为 0，应用列表为 1。滑动期间抑制地图触摸。 */
     @Volatile
     var tileSlideFraction: Float = 0f
         private set
@@ -374,6 +377,9 @@ object VirtualLauncher {
     @Volatile
     var dashboardMode: Boolean = false
         private set
+
+    internal val widgetMode: Boolean
+        get() = launchSession.widgetPage && !dashboardMode && !mapFullscreen
 
     /** 仪表盘模式变化监听（GridActivity 切换布局）。 */
     private val dashboardListeners = java.util.concurrent.CopyOnWriteArrayList<(Boolean) -> Unit>()
@@ -460,9 +466,22 @@ object VirtualLauncher {
     /** 当前活动应用屏的坐标倍率（超采样屏=hiScale，原生屏=1）。 */
     fun activeAppScale(): Float = if (composer?.isActiveAppHi() == true && appHiDisplayId >= 0) hiScale else 1f
 
-    private const val DASHBOARD_RAIL = "dashboard-cards"
     private val appRailLock = Any()
     private val appRail = ProjectedAppRailState()
+    private val widgetRailListeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+    @Volatile internal var widgetRailExpanded = false
+        private set
+
+    internal fun addWidgetRailListener(listener: () -> Unit) { widgetRailListeners.addIfAbsent(listener) }
+    internal fun removeWidgetRailListener(listener: () -> Unit) { widgetRailListeners.remove(listener) }
+
+    // Only relayout the three cards. The grid display and the pager stay at their native size.
+    private fun updateWidgetRail() {
+        val open = appRail.expanded && appRail.scene?.key == GridPages.WIDGET_RAIL
+        if (widgetRailExpanded == open) return
+        widgetRailExpanded = open
+        widgetRailListeners.forEach { it() }
+    }
     private data class DrawnRailOwner(val generation: Long, val display: Int)
     @Volatile private var railOwner: DrawnRailOwner? = null
     private var nativeAppDpi = 0
@@ -496,7 +515,8 @@ object VirtualLauncher {
         val scene = appRail.scene ?: return false
         if (appContextRef == null || scene.display <= 0) return false
         appRail.expanded = expanded
-        renderer.setAppRail(true, expanded, railBufferIsFull(scene.display), appRail.generation, scene.key == DASHBOARD_RAIL)
+        updateWidgetRail()
+        renderer.setAppRail(true, expanded, railBufferIsFull(scene.display), appRail.generation, GridPages.isCardPage(scene.key))
         true
     }
 
@@ -505,8 +525,9 @@ object VirtualLauncher {
         return hintDisplaySize(display) == ((streamWidthPx * scale).toInt() to (streamHeightPx * scale).toInt())
     }
 
-    private fun selectGridRail() {
-        if (dashboardMode && !mapFullscreen) selectAppRail(gridDisplayId, DASHBOARD_RAIL) else selectAppRail()
+    private fun selectGridRail(leavingMap: Boolean = false) {
+        val key = GridPages.railKey(dashboardMode, launchSession.widgetPage, mapFullscreen && !leavingMap)
+        selectAppRail(gridDisplayId, key)
     }
 
     private fun selectAppRail(display: Int = -1, key: String? = null): Unit = synchronized(appRailLock) {
@@ -515,6 +536,7 @@ object VirtualLauncher {
         val next = if (display > 0 && key != null) ProjectedAppRailState.Scene(display, key) else null
         val previous = appRail.scene
         if (!appRail.select(next)) return
+        updateWidgetRail()
         railOwner = next?.let { DrawnRailOwner(appRail.generation, it.display) }
         if (previous != null && previous.display != next?.display) {
             if (previous.display == mapDisplayId) resizeMapDisplay(false)
@@ -523,7 +545,7 @@ object VirtualLauncher {
         if (next != null) {
             if (display == mapDisplayId) resizeMapDisplay(true) else resizeAppDisplay(display, true)
         }
-        renderer.setAppRail(next != null, appRail.expanded, next != null && railBufferIsFull(display), appRail.generation, key == DASHBOARD_RAIL)
+        renderer.setAppRail(next != null, appRail.expanded, next != null && railBufferIsFull(display), appRail.generation, GridPages.isCardPage(key))
     }
 
     /** Keep the application's density while supplying a larger real render target. */
@@ -746,9 +768,7 @@ object VirtualLauncher {
         nativeAppDpi = appNativeDensity
         supersampledAppDpi = appHiDensity
         val composer = DualDisplayComposer(encoderSurface, frameWidth, frameHeight, dockAtBottom, appNativeDensity, viewport)
-        composer.targetFps =
-            DisplayPrefs
-                .fps(context)
+        composer.targetFps = CarPictures.runningFps() ?: DisplayPrefs.baseFps(context)
         this.composer = composer
         val displaysCreated = arrayOf(false)
         composer.onSurfacesReady = surfaces@{ dockSurface, appSurface, appHiSurface, mapSurface ->
@@ -1026,7 +1046,7 @@ object VirtualLauncher {
                 if (dockOk && gridOk) ProjectionAppMobileData.start(context.applicationContext, session.generation)
                 appContextRef = context.applicationContext
             }
-            if (dashboardMode) selectGridRail()
+            if (dashboardMode || widgetMode) selectGridRail()
             log("LAUNCHER: dock=$dockOk grid=$gridOk gridDisplay=$gridDisplayId")
             startShizukuHealer()
             // 暗幕组件就绪（常亮+暗幕功能；主界面开关控制启停）
@@ -1045,6 +1065,46 @@ object VirtualLauncher {
     @Volatile
     private var displaysViaService = false
 
+    @Volatile internal var outputSuspended = false
+        private set
+
+    internal fun suspendProjection(): Boolean {
+        if (outputSuspended || appDisplayId <= 0 || dockDisplayId <= 0) return false
+        // Shortcut pages own request callbacks on the old transport. Rebuild them instead.
+        val revision = presentationRevision()
+        if (mediaLanding?.request == revision || mediaShortcut?.presentation == revision ||
+            settingsShortcut?.presentation == revision || composer?.suspendOutput() != true) return false
+        if (!presentationRequests.compareAndSet(revision, revision + 1)) return false
+        outputSuspended = true
+        shortcutGate.reset()
+        settingsShortcut = null
+        mediaShortcut = null
+        mediaLanding = null
+        return true
+    }
+
+    internal fun resumeProjection(context: Context, generation: Long, surface: Surface): Boolean {
+        if (!outputSuspended || !isCurrentSession(generation) ||
+            launchSession.mapPackage != DefaultMapPrefs.selectedPackage(context)) return false
+        if (displaysViaService && CarInputClient.service?.asBinder()?.isBinderAlive != true) return false
+        val manager = context.getSystemService(android.hardware.display.DisplayManager::class.java) ?: return false
+        if (appDisplayId <= 0 || dockDisplayId <= 0 ||
+            listOf(dockDisplayId, appDisplayId, appHiDisplayId, mapDisplayId).any {
+                it >= 0 && manager.getDisplay(it)?.isValid != true
+            }) return false
+        if (composer?.resumeOutput(surface) != true) return false
+        outputSuspended = false
+        composer?.targetFps = CarPictures.runningFps() ?: DisplayPrefs.baseFps(context)
+        ProjectionAppMobileData.recheck(generation)
+        // If the disconnect interrupted the asynchronous first map launch, re-evaluate that tile once.
+        val revision = presentationRevision()
+        mediaUi.post {
+            if (isCurrentSession(generation) && !outputSuspended && presentationRevision() == revision &&
+                dashboardMode && !mapFullscreen) syncGridPage(GridPages.DASHBOARD)
+        }
+        return true
+    }
+
     fun detach() {
         synchronized(navigationStateLock) {
             appContextRef?.let { ProjectionAppMobileData.stop(it, launchSession.generation) }
@@ -1056,8 +1116,13 @@ object VirtualLauncher {
             // 先使排队操作失效，并让实时切换立即看到连接结束。
             launchSession = LaunchSession(launchGenerations.incrementAndGet())
             appContextRef = null
+            outputSuspended = false
         }
-        synchronized(appRailLock) { appRail.select(null); railOwner = null }
+        synchronized(appRailLock) {
+            appRail.select(null)
+            updateWidgetRail()
+            railOwner = null
+        }
         io.github.shaonialife.cardeck.media.OnlineLyrics.onProjectionEnded()
         LauncherActivityTracker.finishCaptured()
         ScreenDimmer
@@ -1203,17 +1268,22 @@ object VirtualLauncher {
     /**
      * 仪表盘模式唯一对账口：置 dashboardMode → 通知（dock 图标/GridActivity pager）
      * → 进入时补地图任务并切 SPLIT，退出时隐藏 tile。
-     * pager 滑动过程只做 tile 位移预览（showMapTile），状态一律在落定（IDLE）时经此对账。
+     * pager 滑动时只预览 tile 位移，落定后用 syncGridPage 同步实际页码。
      */
-    fun syncDashboard(dashboard: Boolean) {
+    fun syncDashboard(dashboard: Boolean) = syncGridPage(if (dashboard) GridPages.DASHBOARD else GridPages.APPS)
+
+    internal fun syncGridPage(position: Int) {
+        val dashboard = position == GridPages.DASHBOARD
+        val widgets = position == GridPages.WIDGETS
         val session = launchSession
         val leaveFullscreen = dashboard && mapFullscreen
-        val changed = dashboardMode != dashboard
+        val changed = dashboardMode != dashboard || session.widgetPage != widgets
         if (changed || leaveFullscreen) presentationRequests.incrementAndGet()
         val presentation = presentationRequests.get()
+        session.widgetPage = widgets
         dashboardMode = dashboard
         if (leaveFullscreen) mapFullscreen = false
-        if (dashboard || changed) selectGridRail()
+        if (dashboard || widgets || changed) selectGridRail()
         if (changed) notifyDashboard()
         if (leaveFullscreen) {
             notifyMapLayout()
@@ -1284,7 +1354,7 @@ object VirtualLauncher {
         if (fullscreen) {
             selectAppRail(mapDisplayId, launchSession.mapPackage)
         } else if (mapFullscreen) {
-            if (dashboardMode) selectAppRail(gridDisplayId, DASHBOARD_RAIL) else selectAppRail()
+            selectGridRail(leavingMap = true)
         }
         if (mapFullscreen == fullscreen) {
             // Switching between full-screen map tasks does not otherwise cause a resize.
@@ -1968,7 +2038,7 @@ object VirtualLauncher {
         if (mediaLanding !== landing || !landing.current()) return
         val renderer = landing.renderer
         val presented = renderer.drawnAppRail?.let {
-            it.displayId == landing.display && it.revision == landing.request && !it.map && !it.dashboard
+            it.displayId == landing.display && it.revision == landing.request && !it.map && !it.grid
         } == true
         when (landing.handoff.advance(android.os.SystemClock.uptimeMillis(), renderer.nativeAppFrame(), presented)) {
             MediaPageHandoff.Action.SELECT -> {
@@ -2303,7 +2373,7 @@ object VirtualLauncher {
         if (display > 0 && display == activeAppDisplayId() && !mapFullscreen) {
             // Returning to the dashboard can reconfigure a settings activity that is already
             // behind the grid. Its late resume must not reclaim the dashboard's display size.
-            if (dashboardMode) {
+            if (dashboardMode || widgetMode && synchronized(appRailLock) { appRail.scene?.key == GridPages.WIDGET_RAIL }) {
                 if (activity == GridActivity::class.java.name) selectGridRail()
                 return
             }
@@ -2314,7 +2384,7 @@ object VirtualLauncher {
                 return
             }
             ownContentResumes.incrementAndGet()
-            if (activity == GridActivity::class.java.name) selectAppRail() else selectAppRail(display, activity)
+            if (activity == GridActivity::class.java.name) selectGridRail() else selectAppRail(display, activity)
         }
     }
 
@@ -2329,7 +2399,7 @@ object VirtualLauncher {
         val display = activeAppDisplayId()
         val ownResume = ownContentResumes.get()
         val expectedScene = synchronized(appRailLock) { appRail.scene } ?: return
-        if (expectedScene.display != display) return
+        if (expectedScene.display != display || GridPages.isCardPage(expectedScene.key)) return
         if (display <= 0 || !railProbeBusy.compareAndSet(false, true)) return
         Bg.run("app-rail") {
             try {
@@ -2344,7 +2414,7 @@ object VirtualLauncher {
                             val activity = foreground.substringAfter('/')
                             synchronized(appRailLock) {
                                 if (appRail.scene != expectedScene) return@post
-                                if (pkg == appContextRef?.packageName && activity == GridActivity::class.java.name) selectAppRail()
+                                if (pkg == appContextRef?.packageName && activity == GridActivity::class.java.name) selectGridRail()
                                 else {
                                     val key = if (pkg != appContextRef?.packageName) pkg else when (activity) {
                                         io.github.shaonialife.cardeck.PhoneSettingsActivity::class.java.name,
@@ -2463,7 +2533,7 @@ object VirtualLauncher {
     internal fun pointerSurface(): PointerSurface? = synchronized(appRailLock) {
         val scene = appRail.scene ?: return@synchronized null
         when {
-            scene.key == DASHBOARD_RAIL && scene.display == gridDisplayId && dashboardMode &&
+            scene.key == GridPages.DASHBOARD_RAIL && scene.display == gridDisplayId && dashboardMode &&
                 !mapFullscreen && canRouteMapTouch() && tileSlideFraction == 0f -> PointerSurface.MAP
             scene.key == NetEaseCarEdition.CAR && scene.display == activeAppDisplayId() &&
                 !dashboardMode && !mapFullscreen -> PointerSurface.NETEASE

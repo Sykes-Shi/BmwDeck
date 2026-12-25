@@ -1,5 +1,6 @@
 package io.github.shaonialife.cardeck.input
 
+import io.github.shaonialife.cardeck.render.CarPictures
 import io.github.shaonialife.cardeck.render.ProjectionArea
 import android.content.Context
 import io.github.shaonialife.cardeck.input.TouchReports.Contact
@@ -104,10 +105,11 @@ object TouchRouter {
         context: Context,
         rawReport: Contact,
     ) {
+        val corrected = CarPictures.touch(rawReport) ?: return
         val mapper = safeAreaMapper
-        val report = if (mapper == null) rawReport else {
-            val (x, y) = mapper.map(rawReport) ?: return
-            rawReport.copy(xPixels = x, yPixels = y)
+        val report = if (mapper == null) corrected else {
+            val (x, y) = mapper.map(corrected) ?: return
+            corrected.copy(xPixels = x, yPixels = y)
         }
         val owner = contactOwner.slot
         if (report.down && owner != null && report.slot != owner) {
@@ -221,8 +223,9 @@ object TouchRouter {
         val handlePin =
             splitHandlePressed ||
                 (contact.down && !pressed && launcher.dashHandleHit(px.toFloat(), py.toFloat()))
-        if (rail?.dashboard == true) {
-            if (!launcher.isAppRailCurrent(rail) || !launcher.dashboardMode || launcher.mapFullscreen ||
+        if (rail?.grid == true) {
+            if (!launcher.isAppRailCurrent(rail) || rail.dashboard != launcher.dashboardMode ||
+                rail.widgets != launcher.widgetMode || launcher.mapFullscreen ||
                 rail.displayId != launcher.gridDisplayId || rail.displayId != launcher.activeAppDisplayId()) {
                 cancelPointer(contact.down)
                 return
@@ -235,8 +238,8 @@ object TouchRouter {
             } else {
                 val onHandle = handlePin
                 if (onHandle) splitHandlePressed = contact.down
-                val tile = if (!onHandle && launcher.canRouteMapTouch() && launcher.mapDisplayId > 0 &&
-                    launcher.tileSlideFraction <= .01f) {
+                val tile = if (rail.dashboard && !onHandle && launcher.canRouteMapTouch() && launcher.mapDisplayId > 0 &&
+                    kotlin.math.abs(launcher.tileSlideFraction) <= .01f) {
                     DashboardTile.at(rail.width, rail.height, launcher.dockAtBottom,
                         launcher.dashSplitPos - DASH_GAP_PX / 2f, launcher.tileSlideFraction)
                 } else null
@@ -286,7 +289,7 @@ object TouchRouter {
             if (!inDock &&
                 launcher.mapDisplayId >= 0 &&
                 launcher.canRouteMapTouch() &&
-                (launcher.mapFullscreen || launcher.tileSlideFraction <= 0.01f) &&
+                (launcher.mapFullscreen || kotlin.math.abs(launcher.tileSlideFraction) <= 0.01f) &&
                 px < launcher.appAreaWidth &&
                 (
                     launcher.mapFullscreen ||
@@ -309,7 +312,7 @@ object TouchRouter {
             if (!inDock &&
                 launcher.mapDisplayId >= 0 &&
                 launcher.canRouteMapTouch() &&
-                (launcher.mapFullscreen || launcher.tileSlideFraction <= 0.01f)
+                (launcher.mapFullscreen || kotlin.math.abs(launcher.tileSlideFraction) <= 0.01f)
             ) {
                 val point = landscapeMapTouch(px, py, dockW, launcher.mapFullscreen, launcher.mapTileWidth,
                     launcher.mapTileHeight, launcher.tileSlideFraction * launcher.appAreaWidth)

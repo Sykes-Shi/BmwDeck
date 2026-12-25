@@ -75,7 +75,7 @@ class GridActivity : CarAppearanceActivity() {
                     event.isCanceled || event.isLongPress || event.repeatCount > 0, android.view.ViewConfiguration.getLongPressTimeout().toLong(),
                 )) {
                     val anchor = dashboardView?.findViewById<View>(R.id.dashMusicApps)
-                    if (mediaVisible && current == 0 && pageView.scrollState == ViewPager2.SCROLL_STATE_IDLE &&
+                    if (mediaVisible && current == GridPages.DASHBOARD && pageView.scrollState == ViewPager2.SCROLL_STATE_IDLE &&
                         VirtualLauncher.dashboardMode && !VirtualLauncher.mapFullscreen && target == VirtualLauncher.activeAppDisplayId() &&
                         anchor?.isActivated == true && anchor.isEnabled && anchor.isShown && anchor.getGlobalVisibleRect(android.graphics.Rect())
                     ) {
@@ -85,7 +85,7 @@ class GridActivity : CarAppearanceActivity() {
                 }
             }
             val picker = dashboardView?.findViewById<View>(R.id.dashMusicPicker)
-            if (current == 0 && picker?.isShown == true && controllerFocus.handle(event, picker)) return true
+            if (current == GridPages.DASHBOARD && picker?.isShown == true && controllerFocus.handle(event, picker)) return true
             val page = controllerPage(current)
             if (page != null) {
                 if (event.action == android.view.KeyEvent.ACTION_DOWN) cursorRevision++
@@ -95,8 +95,8 @@ class GridActivity : CarAppearanceActivity() {
                             val revision = cursorRevision
                             controllerFocus.clear()
                             pageView.setCurrentItem(next, false)
-                            if ((next == 0) != VirtualLauncher.dashboardMode) VirtualLauncher.syncDashboard(next == 0)
-                            pageView.post {
+                            VirtualLauncher.syncGridPage(next)
+                            pageView.doOnPreDraw {
                                 if (!isFinishing && !isDestroyed && pageView.currentItem == next && cursorRevision == revision) {
                                     controllerPage(next)?.let { controllerFocus.selectEdge(it, delta > 0) }
                                 }
@@ -116,8 +116,10 @@ class GridActivity : CarAppearanceActivity() {
         }
         return super.dispatchTouchEvent(event)
     }
-    /** 桌面格子：仪表盘页（第 0 页）/ 固定设置入口 / 普通应用。 */
+    /** 左侧小组件、中间分屏首页、右侧应用网格。 */
     private sealed interface Cell {
+        object Widgets : Cell
+
         object Dashboard : Cell
 
         object Pinned : Cell
@@ -129,6 +131,8 @@ class GridActivity : CarAppearanceActivity() {
 
     private var pages: List<List<Cell>> = emptyList()
     private var pager: ViewPager2? = null
+    private var widgetView: WidgetPageView? = null
+    private var gridResumed = false
     private var dotsRow: LinearLayout? = null
     private var cellWidthPx = 0
     private var cellHeightPx = 0
@@ -189,6 +193,7 @@ class GridActivity : CarAppearanceActivity() {
      *  具名字段（勿内联匿名 lambda）：onDestroy 才能对称移除，否则桌面重建累积泄漏。 */
     private val mapLayoutListener: (Boolean) -> Unit =
         { _ -> runOnUiThread {
+            updateWidgetVisibility()
             refreshDashWallpaper()
         } }
 
@@ -427,20 +432,36 @@ class GridActivity : CarAppearanceActivity() {
             if (installed) View.GONE else View.VISIBLE
     }
 
-    /** 仪表盘模式 → pager 位置同步（0=仪表盘，1+=桌面；已在目标位则不动）。 */
+    private fun updateWidgetVisibility() {
+        widgetView?.setPageVisible(
+            gridResumed && VirtualLauncher.widgetMode && pager?.currentItem == GridPages.WIDGETS &&
+                display?.displayId == VirtualLauncher.gridDisplayId && !isFinishing && !isDestroyed,
+        )
+    }
+
+    private fun syncPagerPosition() {
+        val view = pager ?: return
+        if (pages.isEmpty()) return
+        val target = GridPages.destination(VirtualLauncher.dashboardMode, VirtualLauncher.widgetMode, view.currentItem, pages.size)
+        if (target != view.currentItem) {
+            controllerFocus.clear()
+            view.setCurrentItem(target, false)
+        }
+        updateWidgetVisibility()
+    }
+
+    /** 同步分屏地图、壁纸切片和实际选中的桌面页。 */
     private fun applyDashboardMode(dashboard: Boolean) {
         wallpaperView?.let { view ->
             val params = view.layoutParams as android.widget.FrameLayout.LayoutParams
-            val left = if (dashboard || VirtualLauncher.dockAtBottom) 0 else -(VirtualLauncher.dockWidthPx * VirtualLauncher.gridScale()).toInt()
+            val left = if (dashboard || VirtualLauncher.widgetMode || VirtualLauncher.dockAtBottom) 0 else -(VirtualLauncher.dockWidthPx * VirtualLauncher.gridScale()).toInt()
             if (params.leftMargin != left) { params.leftMargin = left; view.layoutParams = params }
         }
         if (!dashboard) closeMusicApps()
         if (dashboard) dashboardView?.let(::refreshNavigationActions)
         if (mediaVisible) renderMediaCard()
-        val pager = findViewById<ViewPager2>(R.id.gridPager)
-        if (dashboard && pager.currentItem != 0) pager.setCurrentItem(0, false)
-        if (!dashboard && pager.currentItem == 0) pager.setCurrentItem(1, false)
-        if (dashboard && mediaVisible) pager.postInvalidateOnAnimation()
+        syncPagerPosition()
+        if (dashboard && mediaVisible) pager?.postInvalidateOnAnimation()
     }
 
     private fun sendMediaCommand(command: TargetedMediaControls.Command) {
@@ -605,7 +626,9 @@ class GridActivity : CarAppearanceActivity() {
                 iconSizePx = iconSizePx.coerceAtLeast(48)
                 if (cellWidthPx > 0) {
                     reload()
-                    pager?.adapter?.let { if (it.itemCount > 1) it.notifyItemRangeChanged(1, it.itemCount - 1) }
+                    pager?.adapter?.let {
+                        if (it.itemCount > GridPages.APPS) it.notifyItemRangeChanged(GridPages.APPS, it.itemCount - GridPages.APPS)
+                    }
                 }
             }
         }
@@ -628,7 +651,7 @@ class GridActivity : CarAppearanceActivity() {
                                 canvasWidth,
                                 canvasHeight,
                             ).apply {
-                                if (VirtualLauncher.dockAtBottom || VirtualLauncher.dashboardMode) {
+                                if (VirtualLauncher.dockAtBottom || VirtualLauncher.dashboardMode || VirtualLauncher.widgetMode) {
                                     // 竖屏车机：dock 在底部，桌面切片 = 画布顶部
                                     leftMargin = 0
                                     topMargin = 0
@@ -645,14 +668,13 @@ class GridActivity : CarAppearanceActivity() {
                 .addListener(wallpaperListener)
             refreshWallpaperIfChanged()
 
-            // 仪表盘面板已改为 ViewPager2 首页（PageAdapter 绑定时创建），
-            // 此处仅注册全局监听：卡片视觉/媒体状态/壁纸切片/仪表盘模式。
-            DockPrefs.addListener(dockPrefsListener)
-            VirtualLauncher.addDashboardListener(dashboardListener)
-            VirtualLauncher.addMapLayoutListener(mapLayoutListener)
-            applyDashboardMode(VirtualLauncher.dashboardMode)
         }
 
+        // The virtual display can briefly report zero size. Page changes must still reach this grid.
+        DockPrefs.addListener(dockPrefsListener)
+        VirtualLauncher.addDashboardListener(dashboardListener)
+        VirtualLauncher.addMapLayoutListener(mapLayoutListener)
+        applyDashboardMode(VirtualLauncher.dashboardMode)
         pager =
             findViewById<ViewPager2>(R.id.gridPager).apply {
                 offscreenPageLimit = 2
@@ -670,14 +692,16 @@ class GridActivity : CarAppearanceActivity() {
                         !VirtualLauncher.mapFullscreen
 
                 override fun onPageSelected(position: Int) {
-                    if (position != 0) musicAppConfirm.blur()
+                    if (position != GridPages.DASHBOARD) musicAppConfirm.blur()
                     updateDots(position)
+                    updateWidgetVisibility()
                 }
 
                 override fun onPageScrolled(position: Int, positionOffset: Float, offsetPixels: Int) {
-                    if (position == 0 && currentSwipe()) {
-                        VirtualLauncher.setTileSlide(positionOffset)
-                        if (positionOffset < 1f) VirtualLauncher.showMapTile()
+                    if (currentSwipe()) {
+                        val slide = GridPages.tileSlide(position, positionOffset)
+                        VirtualLauncher.setTileSlide(slide)
+                        if (kotlin.math.abs(slide) < 1f) VirtualLauncher.showMapTile()
                     }
                 }
 
@@ -690,8 +714,8 @@ class GridActivity : CarAppearanceActivity() {
                             val apply = currentSwipe()
                             swipeRevision = null
                             if (apply) {
+                                pager?.let { VirtualLauncher.syncGridPage(it.currentItem) }
                                 VirtualLauncher.setTileSlide(0f)
-                                VirtualLauncher.syncDashboard(pager?.currentItem == 0)
                             }
                         }
                     }
@@ -744,6 +768,7 @@ class GridActivity : CarAppearanceActivity() {
     }
 
     override fun onCarAppearanceChanged(day: Boolean) {
+        widgetView?.refreshAppearance()
         refreshWallpaperIfChanged()
         refreshDashWallpaper()
         val root = findViewById<View>(R.id.gridPager) ?: return
@@ -766,6 +791,8 @@ class GridActivity : CarAppearanceActivity() {
     }
 
     override fun onPause() {
+        gridResumed = false
+        updateWidgetVisibility()
         musicAppConfirm.blur()
         super.onPause()
     }
@@ -783,10 +810,12 @@ class GridActivity : CarAppearanceActivity() {
 
     override fun onResume() {
         super.onResume()
+        gridResumed = true
         LauncherActivityTracker.onResumed(this, VirtualLauncher.gridDisplayId)
         VirtualLauncher.refreshCarMapAvailability(this)
         // 也覆盖从设置页返回：勾选变化即时反映
         reload()
+        updateWidgetVisibility()
         dashboardView?.let(::refreshNavigationActions)
         refreshWallpaperIfChanged()
     }
@@ -804,8 +833,11 @@ class GridActivity : CarAppearanceActivity() {
         val density = dm.density
         val chromeHorizontalPx = (2 * 10 * density).toInt() // item_grid_page 左右 padding
         val chromeVerticalPx = ((8 + 26 + 16) * density).toInt() // 上/下 padding + 页点区
-        val usableW = dm.widthPixels - chromeHorizontalPx
-        val usableH = dm.heightPixels - chromeVerticalPx
+        // The initial dashboard can still own a fullscreen buffer. Size the apps page
+        // for the dock-reserved viewport even before the virtual display finishes resizing.
+        val scale = VirtualLauncher.gridScale()
+        val usableW = appGridSpan(dm.widthPixels, VirtualLauncher.appAreaWidth, scale) - chromeHorizontalPx
+        val usableH = appGridSpan(dm.heightPixels, VirtualLauncher.appAreaHeight, scale) - chromeVerticalPx
         if (usableW <= 0 || usableH <= 0) {
             cellWidthPx = 0
             cellHeightPx = 0
@@ -859,40 +891,55 @@ class GridActivity : CarAppearanceActivity() {
                 add(Cell.Pinned) // 桌面第一格：车机设置（固定，不可取消）
                 apps.filter { it.component.flattenToString() in selected }.forEach { add(Cell.App(it)) }
             }
-        // 第 0 页 = 仪表盘，其后为桌面网格页：左右滑动即互相切换
         val previous = pages
         val oldCount = previous.size
-        pages = listOf(listOf<Cell>(Cell.Dashboard)) + cells.chunked(COLUMNS * rows)
+        pages = listOf(listOf(Cell.Widgets), listOf(Cell.Dashboard)) + cells.chunked(COLUMNS * rows)
 
-        val current = pager?.currentItem ?: 0
         pager?.adapter?.let { adapter ->
-            // Page zero owns the live music card. A return from another app or a catalog
-            // refresh can update the app pages without detaching and rebuilding that card.
-            for (i in 1 until minOf(oldCount, pages.size)) {
+            // A catalog refresh must leave the live widgets and music card attached.
+            for (i in GridPages.APPS until minOf(oldCount, pages.size)) {
                 if (previous[i] != pages[i]) adapter.notifyItemChanged(i)
             }
             if (pages.size > oldCount) adapter.notifyItemRangeInserted(oldCount, pages.size - oldCount)
             if (pages.size < oldCount) adapter.notifyItemRangeRemoved(pages.size, oldCount - pages.size)
         }
         if (oldCount != pages.size) rebuildDots()
-        // 位置与仪表盘模式对账（home 键循环/应用启动会改 dashboardMode）：
-        // 仅纠偏方向，不把停在桌面第 N 页的用户拽回第 1 页
-        if (VirtualLauncher.dashboardMode && current != 0) pager?.setCurrentItem(0, false)
-        if (!VirtualLauncher.dashboardMode && current == 0) pager?.setCurrentItem(1, false)
-        if ((pager?.currentItem ?: 0) >= pages.size) pager?.setCurrentItem(pages.size - 1, false)
-        updateDots(pager?.currentItem ?: 0)
+        // An asynchronous app scan can finish between finger-up and page settling.
+        if (pager?.scrollState == ViewPager2.SCROLL_STATE_IDLE) syncPagerPosition()
+        updateDots(pager?.currentItem ?: GridPages.DASHBOARD)
     }
+
+    private class WidgetHolder(val page: WidgetPageView) : RecyclerView.ViewHolder(page)
 
     private inner class PageAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         override fun getItemCount(): Int = pages.size
 
-        override fun getItemViewType(position: Int): Int = if (pages.getOrNull(position)?.firstOrNull() is Cell.Dashboard) 0 else 1
+        override fun getItemViewType(position: Int): Int = minOf(position, GridPages.APPS)
+
+        override fun onViewAttachedToWindow(holder: RecyclerView.ViewHolder) {
+            if (holder is WidgetHolder) {
+                widgetView = holder.page
+                holder.page.refreshAppearance()
+                updateWidgetVisibility()
+            }
+        }
+
+        override fun onViewDetachedFromWindow(holder: RecyclerView.ViewHolder) {
+            if (holder is WidgetHolder) {
+                holder.page.setPageVisible(false)
+                if (widgetView === holder.page) widgetView = null
+            }
+        }
 
         override fun onCreateViewHolder(
             parent: ViewGroup,
             viewType: Int,
         ): RecyclerView.ViewHolder =
-            if (viewType == 0) {
+            if (viewType == GridPages.WIDGETS) {
+                WidgetHolder(WidgetPageView(parent.context).apply {
+                    layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                })
+            } else if (viewType == GridPages.DASHBOARD) {
                 // 仪表盘页 = 无边距容器：音乐卡面板 + 分屏拖拽把手（把手落在加宽的
                 // 中缝内、不被合成器叠画的地图 tile 遮挡，触摸走应用屏正常派发）
                 val container = android.widget.FrameLayout(parent.context)
@@ -944,7 +991,7 @@ class GridActivity : CarAppearanceActivity() {
                     val grid = display?.displayId ?: -1
                     VirtualLauncher.startSurfacePointer(PointerSurface.MAP) {
                         VirtualLauncher.isCurrentSession(owner) && grid > 0 && grid == VirtualLauncher.gridDisplayId &&
-                            !isFinishing && !isDestroyed && pager?.currentItem == 0
+                            !isFinishing && !isDestroyed && pager?.currentItem == GridPages.DASHBOARD
                     }
                 }
             }
@@ -1094,7 +1141,7 @@ class GridActivity : CarAppearanceActivity() {
                 val label = view.findViewById<TextView>(R.id.cellLabel)
                 carPalette.appCell(view, label)
                 when (cell) {
-                    is Cell.Dashboard -> Unit // 仪表盘独立成页，不进网格
+                    Cell.Widgets, Cell.Dashboard -> Unit // 独立成页，不进应用网格
                     is Cell.Pinned -> {
                         icon.setImageResource(R.drawable.ic_app_settings)
                         label.text = getString(R.string.car_settings)
@@ -1149,7 +1196,7 @@ class GridActivity : CarAppearanceActivity() {
                 },
             )
         }
-        updateDots(0)
+        updateDots(pager?.currentItem ?: GridPages.DASHBOARD)
     }
 
     private fun updateDots(selected: Int) {
@@ -1173,7 +1220,11 @@ class GridActivity : CarAppearanceActivity() {
         super.onDestroy()
     }
 
-    override fun onBackPressed() { closeMusicApps(restoreFocus = true) }
+    override fun onBackPressed() {
+        if (VirtualLauncher.widgetMode && pager?.currentItem == GridPages.WIDGETS) {
+            VirtualLauncher.onHomePressed()
+        } else closeMusicApps(restoreFocus = true)
+    }
 
     private companion object {
         const val COLUMNS = 4 // CarPlay 规格：强制 4 列
@@ -1187,4 +1238,10 @@ class GridActivity : CarAppearanceActivity() {
         /** 格子目标高宽比（高/宽）：竖屏加行的收敛目标。 */
         const val CELL_HEIGHT_RATIO = 1.25f
     }
+}
+
+/** The launcher reports the net app area in stream pixels; grid displays may be supersampled. */
+internal fun appGridSpan(displayPx: Int, appAreaPx: Int, scale: Float): Int {
+    val target = (appAreaPx * scale).toInt()
+    return if (target > 0) minOf(displayPx, target) else displayPx
 }

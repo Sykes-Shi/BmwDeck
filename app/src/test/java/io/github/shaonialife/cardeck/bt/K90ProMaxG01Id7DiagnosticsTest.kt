@@ -33,6 +33,7 @@ class K90ProMaxG01Id7DiagnosticsTest {
     fun missingOrDefaultDimensionsCannotEnableDiagnostics() {
         assertFalse(matches(profile = pair.copy(head = HeadUnitProfile.AUTO)))
         assertFalse(matches(profile = pair.copy(phone = PhoneProfile.AUTO)))
+        assertFalse(matches(profile = pair.copy(universal = true)))
         assertFalse(matches(profile = CompatAudioProfile(target = car)))
         assertEquals(HeadUnitProfile.ID7, HeadUnitProfile.BMW_G01_ID7.resolve("unclassified"))
         assertEquals(PhoneProfile.XIAOMI, PhoneProfile.REDMI_K90_PRO_MAX.resolve("Xiaomi", "25102RKBEC"))

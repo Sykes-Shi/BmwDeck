@@ -1,5 +1,7 @@
 package io.github.shaonialife.cardeck.ui
 
+import io.github.shaonialife.cardeck.render.CarPictures
+import io.github.shaonialife.cardeck.projectionHistoryKey
 import android.os.Build
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -79,6 +81,8 @@ internal class CompatAudioDialog(
             options += "画面遮挡避让　${profile.universalAreaMode.label}" to {
                 choose("本车画面遮挡避让", ProjectionAreaMode.entries.map { it.label }, profile.universalAreaMode.ordinal) {
                     CompatAudioPrefs.saveUniversalArea(activity, profile, ProjectionAreaMode.entries[it])
+                    CarPictures.view(activity)?.takeIf { screen -> screen.screen.car == projectionHistoryKey(profile.target) }
+                        ?.let { screen -> CarPictures.edit(activity, screen) { it.changeArea(null) } }
                 }
             }
         }
@@ -87,6 +91,8 @@ internal class CompatAudioDialog(
             options += "避让车机底栏　$current" to {
                 choose("避让车机底栏", listOf("开启", "关闭"), if (profile.avoidBottomBar) 0 else 1) {
                     CompatAudioPrefs.saveSafeArea(activity, profile, it == 0)
+                    CarPictures.view(activity)?.takeIf { screen -> screen.screen.car == projectionHistoryKey(profile.target) }
+                        ?.let { screen -> CarPictures.edit(activity, screen) { it.changeArea(null) } }
                 }
             }
         }

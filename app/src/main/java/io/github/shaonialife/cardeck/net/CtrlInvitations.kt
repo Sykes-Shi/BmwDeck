@@ -40,6 +40,41 @@ internal class CtrlInvitations {
         return true
     }
 
+    /** The same advertisement can outlive several RFCOMM sessions. Count also separates events
+     * which share one millisecond. This does not consume or change ordinary invitation handling. */
+    internal class Round(val since: Long, val floor: Int)
+    private var activeRound: Round? = null
+
+    @Synchronized
+    fun beginRound(nowMs: Long) = Round(nowMs, count).also { activeRound = it }
+
+    @Synchronized
+    fun currentRound(round: Round?) = round != null && activeRound === round
+
+    internal class Witness(
+        val round: Round,
+        val number: Int,
+        val local: String,
+        val peer: Inet4Address,
+        val receivedAt: Long,
+    )
+
+    @Synchronized
+    fun witness(nowMs: Long, receiver: Long, round: Round): Witness? {
+        if (!currentRound(round) || count <= round.floor) return null
+        val receipt = recent(nowMs, receiver)?.takeIf { it.timeMs >= round.since } ?: return null
+        return Witness(round, count, receipt.localAddress ?: return null, receipt.peer ?: return null, receipt.timeMs)
+    }
+
+    @Synchronized
+    fun consumeWitness(nowMs: Long, receiver: Long, expected: Witness): Boolean {
+        val receipt = recent(nowMs, receiver) ?: return false
+        if (!currentRound(expected.round) || count != expected.number ||
+            receipt.localAddress != expected.local || receipt.peer != expected.peer) return false
+        pending = null
+        return true
+    }
+
     /** Comparison results only. Null means the corresponding evidence was unavailable. */
     @Synchronized
     fun describePending(

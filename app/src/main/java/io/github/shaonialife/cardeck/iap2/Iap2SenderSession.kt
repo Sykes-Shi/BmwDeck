@@ -51,6 +51,9 @@ class Iap2SenderSession(
     private val bmwProbeAttempts: AtomicInteger = sharedBmwProbeAttempts,
     private val reportHotspotWait: Boolean = false,
 ) {
+    internal var early58Trial: (() -> Boolean)? = null
+    internal var missingHotspot: ((Boolean) -> Unit)? = null
+
     /** 从 0x5703 + 0x4301 解析出的接收端信息。 */
     data class CarPlayEndpoint(
         val ssid: String,
@@ -244,7 +247,13 @@ class Iap2SenderSession(
         if (bmwProbeCandidate && !bmwProbe) {
             log("EXPERIMENT: BMW 探测已达本次进程上限，跳过试探")
         }
-        val bmwEarlyGreeting =
+        val early58 = early58Trial?.invoke() == true &&
+            io.github.shaonialife.cardeck.net.WlanEvidence.early58(
+                identityParams[1]?.value?.asStringOrEmpty(), identityParams[2]?.value?.asStringOrEmpty(),
+                eaProtocols.any { (_, name) -> name == "com.bmw.carplay" }, declaresReceiveWifi, declaresSendWifi,
+            )
+        if (early58) log("BMW-58: 已匹配所选车机和双向热点能力，提前一次原有状态通知")
+        val bmwEarlyGreeting = early58 ||
             (isBmwMgu24 || (identityText.contains("bmw") && identityText.contains("mgu-50-p"))) &&
                 eaProtocols.any { (_, name) -> name == "com.bmw.carplay" } &&
                 declaresReceiveWifi == true && declaresSendWifi == true
@@ -295,6 +304,7 @@ class Iap2SenderSession(
                 if (wifiConfiguration == null) {
                     val waitedMs = (System.nanoTime() - wifiWaitStartedAt) / 1_000_000L
                     channel.closeSource?.let { source ->
+                        missingHotspot?.invoke(false)
                         throw IOException("等待车机热点配置（0x5703）时蓝牙链路结束 source=$source waitMs=$waitedMs")
                     }
                     log("iap2 0x5703 未在窗口内到达，链路仍在线，准备发送会话请求 waitMs=$waitedMs")
@@ -365,6 +375,7 @@ class Iap2SenderSession(
                 (startSession == null || parseStartSession(startSession, null).ssid.isEmpty())
             ) {
                 val reason = if (channel.isAlive) "接收窗口结束" else "蓝牙链路已关闭"
+                missingHotspot?.invoke(channel.isAlive)
                 if (reportHotspotWait) throw hotspotWaitFailure(waitStartedAt, reason)
                 throw IOException("本次未取得车机热点凭据：$reason，0x5703/0x4301 未提供有效 AP 信息")
             }
@@ -383,6 +394,7 @@ class Iap2SenderSession(
             if (startSession != null) {
                 parseStartSession(startSession, wifiFromExchange)
             } else {
+                if (wifiFromExchange == null) missingHotspot?.invoke(channel.isAlive)
                 if (wifiFromExchange == null && reportHotspotWait) {
                     val reason = when {
                         !channel.isAlive -> "蓝牙链路已关闭"

@@ -75,6 +75,7 @@ class Iap2BluetoothClient(
     @Volatile
     private var activeChannel: Iap2LinkChannel? = null
     internal val hasControlChannel: Boolean get() = activeChannel != null
+    internal val phoneIdentityHint get() = activeChannel?.takeIf { it.isAlive }?.phoneIdentityHint
 
     @Volatile
     private var running = false
@@ -82,32 +83,15 @@ class Iap2BluetoothClient(
     /** 目标设备不在已配对列表的提示节流（避免每 3 秒刷屏）。 */
     private var lastTargetMissingLogAt = 0L
 
-    /** 「无 iAP2 服务→跳过」日志去重（每地址一次即可，重复轮询不刷屏）。 */
-    private val skippedNoService = java.util.Collections.synchronizedSet(HashSet<String>())
-
-    /** 「是否提供 iAP2 服务」结论缓存（地址→结论）：SDP 查询不便宜，勿每 3s 重查。 */
-    private val iap2ServiceCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    @SuppressLint("MissingPermission")
+    private fun hasCachedIap2Service(device: BluetoothDevice): Boolean =
+        runCatching { advertisesAccessoryIap2(device.uuids) { it.uuid } }.getOrDefault(false)
 
     /**
-     * 设备是否提供配件端 iAP2 服务（…caff）：先读系统 uuids 缓存，缺失再
-     * `fetchUuidsWithSdp` 触发一次 SDP 查询并等 `ACTION_UUID` 广播（超时按无服务）。
-     * 结论缓存到客户端停止——车机固件升级换 UUID 的场景由重启 App 覆盖。
-     * 权限：start() 已校验 BLUETOOTH_CONNECT；uuids/fetchUuidsWithSdp 的
-     * SecurityException 由 runCatching 吸收（探测失败按无服务处理，不断音频）。
+     * 缓存缺失时主动刷新 SDP。广播只用来唤醒等待，结果以系统记录的实际 UUID 为准。
      */
     @SuppressLint("MissingPermission")
-    private fun awaitIap2Service(device: BluetoothDevice): Boolean {
-        iap2ServiceCache[device.address]?.let { return it }
-
-        fun cachedHas(): Boolean =
-            runCatching {
-                device.uuids?.any { it == ACCESSORY_IAP2_UUID } == true
-            }.getOrDefault(false)
-
-        if (cachedHas()) {
-            iap2ServiceCache[device.address] = true
-            return true
-        }
+    private fun refreshIap2Service(device: BluetoothDevice): Boolean {
         val latch = java.util.concurrent.CountDownLatch(1)
         val receiver =
             object : android.content.BroadcastReceiver() {
@@ -138,9 +122,7 @@ class Iap2BluetoothClient(
             }
         }
         runCatching { context.unregisterReceiver(receiver) }
-        val has = cachedHas()
-        iap2ServiceCache[device.address] = has
-        return has
+        return hasCachedIap2Service(device)
     }
 
     /** 「蓝牙已连接→已断开」日志节流时间戳。 */
@@ -158,7 +140,7 @@ class Iap2BluetoothClient(
         waitForCallback: Boolean = false,
         inboundWaitMillis: Long = 0L,
         diagnostics: K90ProMaxG01Id7Diagnostics? = null,
-        universal: UniversalBluetoothRun? = null,
+        selectedRun: SelectedBluetoothRun? = null,
     ): Boolean {
         if (running) return true
         if (!hasPermission()) {
@@ -175,9 +157,6 @@ class Iap2BluetoothClient(
             log("BT-C: 蓝牙不可用或未开启")
             return false
         }
-        // 每轮启动重置 SDP 结论与跳过日志（新配对/换固件后重新探测）
-        iap2ServiceCache.clear()
-        skippedNoService.clear()
         running = true
         val myGeneration = generation.incrementAndGet()
         val target = targetProvider()
@@ -195,7 +174,7 @@ class Iap2BluetoothClient(
             XiaomiBluetoothProfileCompat.enabled(context, it.address)
         }
         val callbackWaitMillis = when {
-            universal != null -> universal.callbackWaitMillis(waitForCallback)
+            selectedRun != null -> selectedRun.callbackWaitMillis(waitForCallback)
             id6Target != null && waitForCallback -> ID6_CALLBACK_WINDOW_MILLIS
             iqooTarget != null -> inboundWaitMillis
             else -> 0L
@@ -212,7 +191,7 @@ class Iap2BluetoothClient(
                 }
             }
             if (!running || generation.get() != myGeneration) return@Thread
-            connectLoop(myGeneration, preservedTarget, id6Target, diagnostics, universal)
+            connectLoop(myGeneration, preservedTarget, id6Target, diagnostics, selectedRun)
         }, "iap2-bt-client").apply {
             isDaemon = true
             thread = this
@@ -227,7 +206,7 @@ class Iap2BluetoothClient(
         preservedTarget: TargetDevicePrefs.Target?,
         id6Target: TargetDevicePrefs.Target?,
         diagnostics: K90ProMaxG01Id7Diagnostics?,
-        universal: UniversalBluetoothRun?,
+        selectedRun: SelectedBluetoothRun?,
     ) {
         val adapter =
             try {
@@ -239,6 +218,8 @@ class Iap2BluetoothClient(
         var lastDiagnosticAt: Long? = null
         var diagnosticAttempt = 0
         var announcedFallback = false
+        val autoCandidates = AutoBluetoothCandidates()
+        val skipped = mutableSetOf<String>()
         while (running && generation.get() == myGeneration) {
             // 静默降噪（2026-10-10 用户实测后启用）——会话期间完全静默，不产生任何连接尝试/日志：
             //  - inboundActive：接收端正在连我们（两条 RFCOMM 会互相踩；Audi 实测双会话混乱）
@@ -249,7 +230,7 @@ class Iap2BluetoothClient(
                 sleepQuietly(2_000)
                 continue
             }
-            if (universal != null && !universal.matches(targetProvider()?.address)) return
+            if (selectedRun != null && !selectedRun.matches(targetProvider()?.address)) return
             val candidates = candidateDevices(adapter)
             if (candidates.isEmpty()) {
                 log("BT-C: 没有已配对的蓝牙设备——请先在系统设置里与车机完成蓝牙配对")
@@ -265,22 +246,27 @@ class Iap2BluetoothClient(
                     } catch (_: SecurityException) {
                         null
                     } ?: device.address
-                if (universal != null && !universal.canDial(device.address)) continue
-                runCatching { adapter.cancelDiscovery() }
-                // 自动模式（未选目标）先过 SDP 闸门：候选=全部已配对设备，耳机/手表
-                // 没有 iAP2 服务，连不上还白白被断 HFP/A2DP（设备级断开兜底更会波及
-                // 其它在线设备）——确认提供 …caff 才进入「断开+连接」流程。选定目标
-                // 的设备不过闸（用户显式指定，保持原路径与时序）。
+                if (selectedRun != null && !selectedRun.canDial(device.address)) continue
                 val selected = targetProvider()
                 if (selected != null && !TargetDevicePrefs.matches(selected, device.address)) continue
-                if (selected == null && !awaitIap2Service(device)) {
-                    if (skippedNoService.add(device.address)) {
-                        log("BT-C: 跳过「$name」（未发现 iAP2 服务，跳过主动连接并保留音频连接，车机仍可回连）")
+                if (selected == null) {
+                    val skip = autoCandidates.skipReason(
+                        device.address,
+                        runCatching { device.bluetoothClass?.deviceClass }.getOrNull(),
+                        cached = { hasCachedIap2Service(device) },
+                        refresh = { refreshIap2Service(device) },
+                    )
+                    if (skip != null) {
+                        if (skipped.add(device.address)) log("BT-C: 跳过「$name」（${skip.label}，保留音频连接）")
+                        continue
                     }
-                    continue
+                    // SDP 可以阻塞 2.5 秒。此时另一辆车可能已回连，或用户刚选定了目标。
+                    if (!running || generation.get() != myGeneration) return
+                    if (BtSessionGate.inboundActive || BtSessionGate.sessionActive || targetProvider() != null) break
                 }
+                runCatching { adapter.cancelDiscovery() }
                 // selected was checked against the actual device above; also require the startup target.
-                val keepProfiles = universal != null || (preservedTarget != null && TargetDevicePrefs.matches(preservedTarget, selected?.address))
+                val keepProfiles = selectedRun != null || (preservedTarget != null && TargetDevicePrefs.matches(preservedTarget, selected?.address))
                 var profilesDisconnected = false
                 if (keepProfiles) {
                     diagnosticAttempt++
@@ -301,12 +287,13 @@ class Iap2BluetoothClient(
                         }
                     }
                 }
-                if ((id6Target != null || universal != null) && (BtSessionGate.inboundActive || BtSessionGate.sessionActive)) break
-                if (universal != null) {
-                    if (!universal.canDial(device.address)) break
+                if ((id6Target != null || selectedRun != null) && (BtSessionGate.inboundActive || BtSessionGate.sessionActive)) break
+                if (selectedRun != null) {
+                    if (!selectedRun.canDial(device.address)) break
                     if (!announcedFallback) {
                         announcedFallback = true
-                        log("BT-通用: 开始主动连接已选车机，保留通话与媒体蓝牙")
+                        val tag = if (diagnostics != null) "BT-K90-G01" else "BT-通用"
+                        log("$tag: 开始主动连接已选车机，保留通话与媒体蓝牙")
                     }
                 }
                 val socket = tryConnect(device, myGeneration) { stage, error, elapsedMs ->
@@ -326,9 +313,6 @@ class Iap2BluetoothClient(
                     }
                 }
                 if (socket != null) {
-                    if (diagnostics != null && running && generation.get() == myGeneration) {
-                        diagnostics.outboundConnected(selected?.address, device.address)
-                    }
                     log("BT-C: ✓ 已连入 $name 的无线 iAP2 服务（RFCOMM 建立）")
                     connected = socket
                     break
@@ -345,8 +329,8 @@ class Iap2BluetoothClient(
                 sleepQuietly(RETRY_DELAY_MILLIS)
                 continue
             }
-            if (universal != null && (BtSessionGate.sessionActive || BtSessionGate.inboundActive ||
-                    !universal.claim(socket.remoteDevice.address, socket))) {
+            if (selectedRun != null && (BtSessionGate.sessionActive || BtSessionGate.inboundActive ||
+                    !selectedRun.claim(socket.remoteDevice.address, socket))) {
                 currentSocket.compareAndSet(socket, null)
                 runCatching { socket.close() }
                 sleepQuietly(RETRY_DELAY_MILLIS)
@@ -354,19 +338,20 @@ class Iap2BluetoothClient(
             }
             val id6Peer = id6Target?.let { TargetDevicePrefs.matches(it, socket.remoteDevice.address) } == true
             val ownsPeer = {
-                running && generation.get() == myGeneration && (universal == null || universal.owns(socket)) && (!id6Peer ||
+                running && generation.get() == myGeneration && (selectedRun == null || selectedRun.owns(socket)) && (!id6Peer ||
                     (id6Target != null && TargetDevicePrefs.matches(id6Target, targetProvider()?.address) &&
                         !BtSessionGate.inboundActive && !BtSessionGate.sessionActive))
             }
             try {
                 if (ownsPeer()) {
-                    runSession(socket, myGeneration, ownsPeer, id6Peer, universal)
+                    diagnostics?.outboundConnected(targetProvider()?.address, socket.remoteDevice.address)
+                    runSession(socket, myGeneration, ownsPeer, id6Peer, selectedRun)
                 } else {
                     currentSocket.compareAndSet(socket, null)
                     runCatching { socket.close() }
                 }
             } finally {
-                universal?.release(socket)
+                selectedRun?.release(socket)
             }
             sleepQuietly(RETRY_DELAY_MILLIS)
         }
@@ -375,7 +360,7 @@ class Iap2BluetoothClient(
 
     /**
      * 候选设备：优先 SDP 缓存里带配件端 UUID 的已配对设备；
-     * 缓存缺失时退化为全部已配对设备（connect 时的 SDP 查询会自行过滤）。
+     * 其它设备仍排在后面接受 SDP 探测，避免耳机缓存了同名服务而车机的缓存尚未就绪。
      * 指定了目标车机时**只返回该设备**（用户配对了多台车机时避免误连）。
      */
     @SuppressLint("MissingPermission")
@@ -403,11 +388,8 @@ class Iap2BluetoothClient(
             }
             return hit
         }
-        val withService =
-            bonded.filter { device ->
-                device.uuids?.any { it.uuid == ACCESSORY_IAP2_UUID } == true
-            }
-        return if (withService.isNotEmpty()) withService else bonded
+        val (withService, remaining) = bonded.partition(::hasCachedIap2Service)
+        return withService + remaining
     }
 
     @SuppressLint("MissingPermission")
@@ -447,7 +429,7 @@ class Iap2BluetoothClient(
     }
 
     @SuppressLint("MissingPermission")
-    private fun runSession(socket: BluetoothSocket, myGeneration: Long, ownsPeer: () -> Boolean, id6Peer: Boolean, universal: UniversalBluetoothRun?) {
+    private fun runSession(socket: BluetoothSocket, myGeneration: Long, ownsPeer: () -> Boolean, id6Peer: Boolean, selectedRun: SelectedBluetoothRun?) {
         val stream = try {
             StreamDuplexStream(socket.inputStream, socket.outputStream) { runCatching { socket.close() } }
         } catch (error: IOException) {
@@ -459,7 +441,7 @@ class Iap2BluetoothClient(
         val channel = Iap2LinkChannel(stream, name = "iap2-bt-car") { line -> log(line) }
         try {
             synchronized(socketLock) {
-                if (!ownsPeer() || currentSocket.get() !== socket || (universal != null && BtSessionGate.sessionActive)) return
+                if (!ownsPeer() || currentSocket.get() !== socket || (selectedRun != null && BtSessionGate.sessionActive)) return
                 activeChannel = channel
             }
             if (id6Peer) {
@@ -474,7 +456,7 @@ class Iap2BluetoothClient(
             }
             val peerAddress = runCatching { socket.remoteDevice.address }.getOrNull()
             channel.runSenderSession(context, SESSION_TIMEOUT_MILLIS, log, onEndpoint, onWifiCredentials, onEndpointUpdate, peerAddress) {
-                universal == null || (ownsPeer() && currentSocket.get() === socket)
+                selectedRun == null || (ownsPeer() && currentSocket.get() === socket)
             }
         } catch (error: IOException) {
             if (generation.get() == myGeneration) log("BT-C: SESSION 失败 - ${error.message}")

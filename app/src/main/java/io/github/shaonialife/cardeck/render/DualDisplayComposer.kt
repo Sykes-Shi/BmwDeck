@@ -122,7 +122,36 @@ class DualDisplayComposer(
         GLES20.glGetError() == GLES20.GL_NO_ERROR
     }
     private val running = AtomicBoolean(false)
-    private var glThread: Thread? = null
+    @Volatile private var glThread: Thread? = null
+
+    // EGL context and input textures always stay on their owner thread.
+    private class OutputChange(val target: Surface?) {
+        val done = CountDownLatch(1)
+        @Volatile var ok = false
+    }
+    private val outputChanges = java.util.concurrent.ArrayBlockingQueue<OutputChange>(1)
+
+    fun suspendOutput(): Boolean = changeOutput(null)
+    fun resumeOutput(surface: Surface): Boolean = surface.isValid && changeOutput(surface)
+
+    @Synchronized
+    private fun changeOutput(target: Surface?): Boolean {
+        val thread = glThread ?: return false
+        if (!running.get() || !thread.isAlive || Thread.currentThread() === thread) return false
+        val request = OutputChange(target)
+        if (!outputChanges.offer(request)) return false
+        val completed = try {
+            request.done.await(1200, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!completed) {
+            outputChanges.remove(request)
+            stop()
+        }
+        return completed && request.ok
+    }
 
     /** start() 的就绪闩：GL 交付输入 Surface 后放行（注意不能等合成循环退出） */
     @Volatile
@@ -229,13 +258,13 @@ class DualDisplayComposer(
     @Volatile internal var drawnAppPointer: io.github.shaonialife.cardeck.launcher.CarAppPoint? = null
         private set
 
-    private data class AppRail(val expanded: Boolean, val fullscreenBuffer: Boolean, val sceneGeneration: Long, val dashboard: Boolean)
+    private data class AppRail(val expanded: Boolean, val fullscreenBuffer: Boolean, val sceneGeneration: Long, val grid: Boolean)
     @Volatile private var appRail: AppRail? = null
     @Volatile internal var drawnAppRail: AppRailFrame? = null
         private set
 
-    internal fun setAppRail(eligible: Boolean, expanded: Boolean, fullscreenBuffer: Boolean, sceneGeneration: Long = 0, dashboard: Boolean = false) {
-        val next = if (eligible) AppRail(expanded, fullscreenBuffer, sceneGeneration, dashboard) else null
+    internal fun setAppRail(eligible: Boolean, expanded: Boolean, fullscreenBuffer: Boolean, sceneGeneration: Long = 0, grid: Boolean = false) {
+        val next = if (eligible) AppRail(expanded, fullscreenBuffer, sceneGeneration, grid) else null
         if (next != appRail) {
             appRail = next
             overlayDirty = true
@@ -290,6 +319,8 @@ class DualDisplayComposer(
 
     /** 叠加卡片纹理（0 = 尚未创建，仅 GL 线程访问）。 */
     private var overlayTexture = 0
+    private var touchTexture = 0
+    private var touchStep = -1
 
     /** 超采样输入（GL 线程创建；start() 返回后对其他线程安全可读）。 */
     @Volatile
@@ -332,6 +363,8 @@ class DualDisplayComposer(
                 } catch (error: IllegalStateException) {
                     failure = error
                 } finally {
+                    running.set(false)
+                    outputChanges.poll()?.done?.countDown()
                     ready.countDown()
                 }
             }, "dual-composer").apply {
@@ -498,7 +531,7 @@ class DualDisplayComposer(
                 0,
             )
         checkEgl(context != EGL14.EGL_NO_CONTEXT, "eglCreateContext")
-        val outputSurface: EGLSurface =
+        var outputSurface: EGLSurface =
             EGL14.eglCreateWindowSurface(
                 display,
                 configs[0],
@@ -731,6 +764,7 @@ class DualDisplayComposer(
             drawInput(input, x0, x1, y0, y1)
         }
 
+        var presented = 0L
         fun composeFrame(fullRedraw: Boolean) {
             // 待切应用屏：目标屏出帧即切（帧号前进 / 已有内容 600ms 兜底 / 2s 超时兜底）
             pendingTargetHi?.let { targetHi ->
@@ -782,8 +816,10 @@ class DualDisplayComposer(
             val layout = tileLayout
             val wantsMap = layout == TileLayout.FULLSCREEN && VirtualLauncher.mapFullscreen
             val content = if (wantsMap) map else activeInput
+            val dashboard = VirtualLauncher.dashboardMode
+            val widgets = VirtualLauncher.widgetMode
             val rail = appRail?.takeIf {
-                if (it.dashboard) VirtualLauncher.dashboardMode && !wantsMap
+                if (it.grid) (dashboard || widgets) && !wantsMap
                 else layout != TileLayout.SPLIT && (wantsMap || !VirtualLauncher.dashboardMode)
             }?.let { requested ->
                 content?.let contentFrame@{ input ->
@@ -793,13 +829,15 @@ class DualDisplayComposer(
                     val geometry = input.geometry
                     AppRailFrame(side, requested.expanded, requested.fullscreenBuffer, wantsMap, outWidth, outHeight,
                         dockW, dockH, geometry.width, geometry.height, displayId, VirtualLauncher.presentationRevision(),
-                        densityDpi = appDensityDpi, sceneGeneration = requested.sceneGeneration, dashboard = requested.dashboard)
+                        densityDpi = appDensityDpi, sceneGeneration = requested.sceneGeneration,
+                        dashboard = requested.grid && dashboard, widgets = requested.grid && widgets)
                 }
             }
             if (rail != null && content != null) {
-                if (rail.dashboard) {
+                if (rail.grid) {
                     if (content.hasContent) drawInput(content, 0f, outWidth.toFloat(), 0f, outHeight.toFloat())
-                    if (layout == TileLayout.SPLIT && map?.hasContent == true) {
+                    // A widget swipe may preview the adjacent map, but a settled widget page never owns it.
+                    if (layout == TileLayout.SPLIT && (rail.dashboard || tileSlideFraction != 0f) && map?.hasContent == true) {
                         val tile = DashboardTile.at(outWidth, outHeight, dockAtBottom, tileEdgeOverride, tileSlideFraction)
                         drawInputUV(map!!, tile.left, tile.right, outHeight - tile.bottom, outHeight - tile.top,
                             cornerRadius = TILE_CORNER_RADIUS)
@@ -953,9 +991,26 @@ class DualDisplayComposer(
                 val top = (rail.toggleCenterY - rail.toggleHeight / 2).toFloat()
                 drawOverlay(texture, left, top, left + rail.toggleWidth, top + rail.toggleHeight)
             }
+            val step = CarPictures.targetIndex()
+            if (step != null) {
+                if (touchStep != step || touchTexture == 0) {
+                    val art = TouchTargetArt.create(outWidth, outHeight, step)
+                    try {
+                        touchTexture = uploadBitmap(touchTexture, art)
+                        touchStep = step
+                    } finally {
+                        art.recycle()
+                    }
+                }
+                drawOverlay(touchTexture, 0f, 0f, outWidth.toFloat(), outHeight.toFloat())
+            } else if (touchTexture != 0) {
+                GLES20.glDeleteTextures(1, intArrayOf(touchTexture), 0)
+                touchTexture = 0
+                touchStep = -1
+            }
             val mainSource = if (wantsMap) map else activeInput
             if (!firstFramePresented && !canPresentFirstScreen(
-                    mainSource?.hasContent == true, wantsMap || (rail != null && !rail.dashboard), activeAppHi,
+                    mainSource?.hasContent == true, wantsMap || (rail != null && !rail.grid), activeAppHi,
                     mainSource?.frameCount ?: 0, drawnGrid,
                 )
             ) return
@@ -970,9 +1025,10 @@ class DualDisplayComposer(
                     VirtualLauncher.logSink?.invoke(it)
                 }
                 if (EGL14.eglSwapBuffers(display, outputSurface)) {
+                    presented++
                     if (!firstFramePresented) {
                         firstFramePresented = true
-                        val source = if (wantsMap) "map" else if (rail != null && !rail.dashboard) "app" else "grid"
+                        val source = if (wantsMap) "map" else if (rail != null && !rail.grid) "app" else "grid"
                         VirtualLauncher.logSink?.invoke("DISPLAY: first-content source=$source hi=$activeAppHi elapsedMs=" +
                             (android.os.SystemClock.elapsedRealtime() - startAt))
                     }
@@ -995,7 +1051,42 @@ class DualDisplayComposer(
         // 2026-10-09 实测踩坑：触摸其实送到了，只是没有帧能反映出来）。
         try {
             var lastComposeAt = System.currentTimeMillis()
+            fun unbindOutput(): Boolean {
+                if (outputSurface == EGL14.EGL_NO_SURFACE) return true
+                if (!EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)) return false
+                if (!EGL14.eglDestroySurface(display, outputSurface)) return false
+                outputSurface = EGL14.EGL_NO_SURFACE
+                return true
+            }
             while (running.get()) {
+                val suspended = outputSurface == EGL14.EGL_NO_SURFACE
+                val change = if (suspended) outputChanges.take() else outputChanges.poll()
+                if (change != null) {
+                    try {
+                        val target = change.target
+                        if (target == null) {
+                            change.ok = firstFramePresented && !suspended && unbindOutput()
+                        } else if (suspended && running.get() && target.isValid) {
+                            outputSurface = EGL14.eglCreateWindowSurface(
+                                display, configs[0], target, intArrayOf(EGL14.EGL_NONE), 0,
+                            )
+                            if (outputSurface != EGL14.EGL_NO_SURFACE &&
+                                EGL14.eglMakeCurrent(display, outputSurface, outputSurface, context)) {
+                                val before = presented
+                                composeFrame(fullRedraw = true)
+                                change.ok = running.get() && presented > before
+                                lastComposeAt = System.currentTimeMillis()
+                            }
+                        }
+                    } catch (_: RuntimeException) {
+                        change.ok = false
+                    } finally {
+                        // Release a failed replacement before the cold path reuses the same codec.
+                        if (suspended && !change.ok) runCatching { unbindOutput() }
+                        change.done.countDown()
+                    }
+                    continue
+                }
                 // 快车道（60fps 节流）只由「会被画进输出画面」的输入驱动：
                 // dock + 当前活动应用屏（app/hi 二选一）+ tile 可见时的地图屏。
                 // 高德走地图屏、竖屏应用走超采样屏——只看 dock/原生屏会漏掉它们，
@@ -1019,12 +1110,15 @@ class DualDisplayComposer(
             }
         } catch (_: InterruptedException) {
         } finally {
-            if (pointerTextures.isNotEmpty()) GLES20.glDeleteTextures(pointerTextures.size, pointerTextures.values.toIntArray(), 0)
-            if (handleTextures.isNotEmpty()) GLES20.glDeleteTextures(handleTextures.size, handleTextures.values.toIntArray(), 0)
-            if (buttonTextures.isNotEmpty()) GLES20.glDeleteTextures(buttonTextures.size, buttonTextures.values.toIntArray(), 0)
-            if (overlayTexture != 0) {
-                runCatching { GLES20.glDeleteTextures(1, intArrayOf(overlayTexture), 0) }
-                overlayTexture = 0
+            if (outputSurface != EGL14.EGL_NO_SURFACE) {
+                if (pointerTextures.isNotEmpty()) GLES20.glDeleteTextures(pointerTextures.size, pointerTextures.values.toIntArray(), 0)
+                if (handleTextures.isNotEmpty()) GLES20.glDeleteTextures(handleTextures.size, handleTextures.values.toIntArray(), 0)
+                if (buttonTextures.isNotEmpty()) GLES20.glDeleteTextures(buttonTextures.size, buttonTextures.values.toIntArray(), 0)
+                if (touchTexture != 0) runCatching { GLES20.glDeleteTextures(1, intArrayOf(touchTexture), 0) }
+                if (overlayTexture != 0) {
+                    runCatching { GLES20.glDeleteTextures(1, intArrayOf(overlayTexture), 0) }
+                    overlayTexture = 0
+                }
             }
             runCatching { dock.surface.release() }
             runCatching { app.surface.release() }
@@ -1046,7 +1140,7 @@ class DualDisplayComposer(
                     EGL14.EGL_NO_CONTEXT,
                 )
             }
-            runCatching { EGL14.eglDestroySurface(display, outputSurface) }
+            if (outputSurface != EGL14.EGL_NO_SURFACE) runCatching { EGL14.eglDestroySurface(display, outputSurface) }
             runCatching { EGL14.eglDestroyContext(display, context) }
             runCatching { EGL14.eglTerminate(display) }
         }

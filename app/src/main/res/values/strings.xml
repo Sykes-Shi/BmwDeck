@@ -19,12 +19,15 @@
     <string name="car_map_wait">等待所选地图显示\n可从 BmwDeck 设置更换中控地图</string>
     <string name="car_map_install">请安装或启用已选地图，或在 BmwDeck 设置的「中控地图」中选择其他应用。</string>
     <string name="gt5_audio_recovery">恢复声音</string>
-    <string name="gt5_audio_recovery_hint">请停车后操作。确认音乐正在播放但车内无声，再点「恢复声音」。如正在通话，请等通话结束。</string>
+    <string name="gt5_audio_recovery_hint">请停车后操作。采音已停时，可先恢复声音再播放音乐。若显示采样静音，请确认歌曲正在播放、车内仍无声后再恢复。</string>
     <string name="phone_compat_profiles">车机、手机与音频模式</string>
     <string name="phone_compat_profiles_universal">车机、手机与音频模式 · 通用适配</string>
-    <string name="connection_car_audio_on">车机侧声音 · 开启</string>
-    <string name="connection_car_audio_off">车机侧声音 · 关闭</string>
+    <string name="connection_car_audio_on">本次选择 · 共享声音</string>
+    <string name="connection_car_audio_off">本次选择 · 仅画面</string>
     <string name="gt5_phone_audio_sending">手机音频 · 发送中</string>
     <string name="gt5_phone_audio_not_sending">手机音频 · 未发送</string>
+    <string name="gt5_phone_audio_waiting">手机音频 · 等待首包</string>
+    <string name="gt5_phone_audio_stale">手机音频 · 近期未发</string>
+    <string name="gt5_phone_audio_silent">手机采音 · 持续静音</string>
     <string name="gt5_main_audio_hint">车机请求借用主音频。若车内无声，请停车查看车机当前音源。</string>
 </resources>

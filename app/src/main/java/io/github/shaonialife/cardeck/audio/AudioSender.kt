@@ -69,7 +69,8 @@ class AudioSender internal constructor(
     private val recoverAacTimeout: Boolean = false,
     private val rtp: AudioRtpCursor = newRtpCursor(codec),
     resumingTrack: Boolean = false,
-    private val retainedGt5Track: Boolean = false,
+    private val retainForRecovery: Boolean = false,
+    private val reportGt5Status: Boolean = false,
     paceOnePlusId6AacPackets: Boolean = false,
 ) {
     private val captureMode = AudioCaptureMode
@@ -172,38 +173,67 @@ class AudioSender internal constructor(
      * 「当前/下一包时间戳」，否则锚点里的时间戳永远对不上真实发出的包。
      */
     @Volatile private var restartClock = resumingTrack
-    @Volatile private var gt5SendReleased = !resumingTrack
-    private var manualFirstPacketPending = resumingTrack
+    @Volatile private var retryOutputReleased = !resumingTrack
+    private var retryFirstPacketPending = resumingTrack
+    private var automaticRetry = false
+    private var confirmedLiveRetry = false
+    internal val gt5AacRecoveryEnabled: Boolean
+        get() = reportGt5Status && retainForRecovery && recoverAacTimeout && codec == AudioCodec.AAC_LC
     @Volatile private var terminalAacTimeout = false
     @Volatile private var cleanupComplete = false
     private val captureFinished = java.util.concurrent.CountDownLatch(1)
+    private val captureHandoff = if (retainForRecovery) CaptureHandoff() else null
     @Volatile private var retiredForManualRetry = false
 
-    internal fun gt5RetryReason(): String? = when {
-        !retainedGt5Track -> null
-        !isRunning && cleanupComplete && captureFinished.count == 0L && terminalAacTimeout -> "AAC 输入超时，发送已停止"
-        !isRunning && cleanupComplete && captureFinished.count == 0L && retiredForManualRetry -> "继续上次手动恢复"
-        isRunning && captureStats.sustainedSilence(android.os.SystemClock.elapsedRealtime(), sampleRate, CHANNELS) -> "持续采到全零 PCM"
+    internal fun flowAt(now: Long): AudioFlow {
+        val sent = sendStats.snapshot(android.os.SystemClock.elapsedRealtimeNanos())
+        val cause = recoveryCause()
+        return AudioFlow(
+            diagnosticSenderId, isRunning, captureStats.snapshot(now).lastReadAgeMs, captureStats.signalAgeMs(now),
+            sent.lastSuccessfulSendElapsedNs?.let { (sent.sampledAtElapsedNs - it).coerceAtLeast(0L) / 1_000_000L },
+            sent.totalPacketsSent, cause?.label, cause?.allowBeforePlayback(reportGt5Status) == true,
+        )
+    }
+
+    internal fun recoveryReason(): String? = recoveryCause()?.label
+
+    internal fun recoveryCause(): AudioRetryCause? = when {
+        !retainForRecovery -> null
+        !isRunning && cleanupComplete && captureFinished.count == 0L && terminalAacTimeout -> AudioRetryCause.AAC_TIMEOUT
+        !isRunning && cleanupComplete && captureFinished.count == 0L && captureHandoff?.readFailed == true -> AudioRetryCause.CAPTURE_LOST
+        !isRunning && cleanupComplete && captureFinished.count == 0L && retiredForManualRetry -> AudioRetryCause.RETIRED
+        isRunning && captureStats.sustainedSilence(android.os.SystemClock.elapsedRealtime(), sampleRate, CHANNELS) -> AudioRetryCause.SILENCE
         else -> null
     }
 
     /** Called in the serialized activation worker. The old capture cannot outlive the handoff. */
-    internal fun retireForGt5Retry(): Boolean {
-        if (gt5RetryReason() == null) return false
+    internal fun retireForRetry(mark: Gt5LiveMark? = null): Boolean {
+        if (mark != null) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (!gt5AacRecoveryEnabled || !mark.stillSending(flowAt(now), now, mediaEpoch())) return false
+        } else if (recoveryReason() == null) return false
         retiredForManualRetry = true
         stop()
-        return try {
-            captureFinished.await(3, java.util.concurrent.TimeUnit.SECONDS) && cleanupComplete
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
+        val retired = captureHandoff?.awaitRetirement(captureFinished) == true && cleanupComplete
+        if (!retired) {
+            log("AUDIO-RETRY: 上轮采音尚未释放 sender=$diagnosticSenderId，暂缓重新采音")
         }
+        return retired
     }
 
-    internal fun releaseGt5RetryOutput() {
-        gt5SendReleased = true
+    internal fun releaseRetryOutput(automatic: Boolean = false, confirmedLive: Boolean = false) {
+        automaticRetry = automatic
+        confirmedLiveRetry = confirmedLive
+        retryOutputReleased = true
     }
-    private val wakeTimeline = if (compensatePhoneWake) AudioWakeTimeline(sampleRate) else null
+    // GT5 AAC measures the residual across all long stalls, including wake. Never apply both clocks.
+    private val gt5Timeline = if (gt5AacRecoveryEnabled) rtp.gt5AacTimeline(sampleRate) else null
+    private val gt5Gap = if (gt5AacRecoveryEnabled) Gt5AudioGap() else null
+    private val wakeTimeline = if (compensatePhoneWake && gt5Timeline == null) AudioWakeTimeline(sampleRate) else null
+
+    /** Read volatile diagnostics only. Never block the UI on a send in progress. */
+    internal fun clockSnapshot() =
+        "nextTs=${rtp.timestamp} sampleRate=$sampleRate lastDeficitSamples=${gt5Timeline?.lastDeficitSamples}"
 
     internal fun onPhoneWake() {
         if (running.get()) wakeTimeline?.woke(android.os.SystemClock.elapsedRealtimeNanos(), mediaEpoch())
@@ -236,6 +266,12 @@ class AudioSender internal constructor(
     private val captureStats = PcmCaptureStats()
     private val sendStats = AudioSendStats()
 
+    internal fun gt5AudioStatus(): Gt5AudioStatus = Gt5AudioStatus.from(
+        isRunning,
+        sendStats.snapshot(android.os.SystemClock.elapsedRealtimeNanos()),
+        captureStats.sustainedSilence(android.os.SystemClock.elapsedRealtime(), sampleRate, CHANNELS),
+    )
+
     /** 导出只读当前发送器的统计快照；带代次和时间，不能把上一轮样本当成当前播放。 */
     internal fun captureDiagnosticLines(): List<String> {
         val sampledAt = android.os.SystemClock.elapsedRealtime()
@@ -253,6 +289,10 @@ class AudioSender internal constructor(
             stats.current?.let { add("$prefix window=current ${it.fields()}") }
             stats.latestComplete?.let { add("$prefix window=latest_complete ${it.fields()}") }
             val sending = sendStats.snapshot(android.os.SystemClock.elapsedRealtimeNanos())
+            if (reportGt5Status) {
+                val status = Gt5AudioStatus.from(isRunning, sending, captureStats.sustainedSilence(sampledAt, sampleRate, CHANNELS))
+                add("$prefix gt5PhoneAudio=$status")
+            }
             add("$prefix sendStats ${sending.fields()}")
             sending.current?.let { add("$prefix sendWindow=current ${it.fields()}") }
             sending.latestComplete?.let { add("$prefix sendWindow=latest_complete ${it.fields()}") }
@@ -341,7 +381,7 @@ class AudioSender internal constructor(
             }
 
             checkCurrent()
-            val capture = SystemAudioCapture.open(sampleRate, log, ::current)
+            val capture = SystemAudioCapture.open(sampleRate, log, ::current, released = captureHandoff?.released)
             if (capture == null) {
                 stop()
                 return false
@@ -574,6 +614,7 @@ class AudioSender internal constructor(
                         break
                     }
                 val readFinishedNs = android.os.SystemClock.elapsedRealtimeNanos()
+                gt5Gap?.read(readFinishedNs - readStartedNs)
                 sendStats.recordRead(pcm, read, readStartedNs, readFinishedNs)?.let { observation ->
                     runCatching {
                         log(
@@ -591,9 +632,13 @@ class AudioSender internal constructor(
                             "readUnit=assembled_pcm_frame ${window.fields()}",
                     )
                 }
-                if (read < 0) break
+                if (read < 0) {
+                    captureHandoff?.noteReadEnd(system.readFailure, running.get() && !captureCancelled.get() && !stopped.get())
+                    if (captureHandoff?.readFailed == true) log("AUDIO-RETRY: 采音中断 sender=$diagnosticSenderId reason=${system.readFailure}")
+                    break
+                }
                 if (read < frameBytes) continue // 残包（缓冲尾部）：丢弃，等下一个整包
-                if (!gt5SendReleased) continue
+                if (!retryOutputReleased) continue
                 // Keep the live capture drained during the call. A read spanning either edge
                 // is discarded too, including an entire short call occurring inside one read.
                 if (epoch == null || mediaEpoch() != epoch) continue
@@ -621,7 +666,9 @@ class AudioSender internal constructor(
                                 isCurrent = { running.get() && !stopped.get() && mediaEpoch() == epoch },
                                 onRestart = { restartClock = true },
                             ).also { frames ->
-                                sendStats.recordEncode(encodeStartedNs, android.os.SystemClock.elapsedRealtimeNanos(), frames.size)
+                                val encodeEndedNs = android.os.SystemClock.elapsedRealtimeNanos()
+                                gt5Gap?.encoded(encodeEndedNs - encodeStartedNs)
+                                sendStats.recordEncode(encodeStartedNs, encodeEndedNs, frames.size)
                             }
                         } catch (error: Throwable) {
                             sendStats.recordEncode(encodeStartedNs, android.os.SystemClock.elapsedRealtimeNanos(), 0, failed = true)
@@ -652,9 +699,10 @@ class AudioSender internal constructor(
                         break
                     }
                     if (!running.get() || mediaEpoch() != epoch) break
-                    if (!sendPayload(payload, epoch)) {
-                        sendFailed = true
-                        break
+                    when (sendPayload(payload, epoch)) {
+                        PacketResult.FAILED -> { sendFailed = true; break }
+                        PacketResult.SKIPPED -> break
+                        PacketResult.SENT -> Unit
                     }
                     if (recoverAacTimeout && mediaEpoch() == epoch) {
                         aacEncoder?.notePacketSent(android.os.SystemClock.elapsedRealtimeNanos())
@@ -672,7 +720,7 @@ class AudioSender internal constructor(
             }
         } catch (error: Throwable) {
             // 后台线程未捕获异常会杀死整个进程——音频异常绝不允许冒泡
-            terminalAacTimeout = recoverAacTimeout && error is AacInputTimeout && !captureCancelled.get()
+            terminalAacTimeout = (error is AacInputTimeout || (error is IOException && error.message == "aac_input_timeout")) && !captureCancelled.get()
             logSendWindow("capture_error", force = true)
             log("AUDIO: 采集线程异常退出 - ${error.message}")
         } finally {
@@ -685,27 +733,41 @@ class AudioSender internal constructor(
         }
     }
 
-    /** 封包 + 发送一包（同步更新 seq/ts/nonce 游标）。返回 false 表示链路已断。 */
-    private fun sendPayload(payload: ByteArray, epoch: Long): Boolean {
+    private enum class PacketResult { FAILED, SKIPPED, SENT }
+
+    /** 封包 + 发送一包（同步更新 seq/ts/nonce 游标）。通话切换时丢弃旧批次，保留采音。 */
+    private fun sendPayload(payload: ByteArray, epoch: Long): PacketResult {
         val sendStartedNs = android.os.SystemClock.elapsedRealtimeNanos()
         packetPacing?.noteSendStarted(epoch, sendStartedNs)
         var wireBytes = 0
         var sent = false
+        var skipped = false
+        var socketStartNs = 0L
+        var socketEndNs = 0L
         return try {
-            val client = socket ?: return false
+            val client = socket ?: return PacketResult.FAILED
             fun writePacket(sequence: Int, timestamp: Long, nonce: Long, marker: Boolean) {
                 val wire = sealPacket(payload, sequence, timestamp, nonce, marker)
                 wireBytes = wire.size
-                client.send(DatagramPacket(wire, wire.size))
+                val datagram = DatagramPacket(wire, wire.size)
+                if (gt5Gap != null) socketStartNs = android.os.SystemClock.elapsedRealtimeNanos()
+                client.send(datagram)
+                if (gt5Gap != null) socketEndNs = android.os.SystemClock.elapsedRealtimeNanos()
             }
             val wakeGap = wakeTimeline?.missingSamples(sendStartedNs, rtp.timestamp, epoch) ?: 0L
             val restarted = restartClock
             val missing: Long
             val first: Boolean
-            if (recoverAacTimeout || retainedGt5Track) {
+            if (recoverAacTimeout || retainForRecovery) {
                 val packet = synchronized(rtp) {
-                    if (!running.get() || mediaEpoch() != epoch) return false
-                    val position = rtp.reserve(epoch, sendStartedNs, sampleRate, wakeGap, restarted)
+                    if (!canSendAudioFrame(running.get(), epoch, mediaEpoch())) {
+                        skipped = true
+                        return PacketResult.SKIPPED
+                    }
+                    val gap = gt5Timeline?.correction(
+                        sendStartedNs, rtp.timestamp, epoch, restarted, confirmedLiveRetry && retryFirstPacketPending,
+                    ) ?: wakeGap
+                    val position = rtp.reserve(epoch, sendStartedNs, sampleRate, gap, restarted)
                     writePacket(position.sequence, position.timestamp, position.nonce, position.marker)
                     position
                 }
@@ -718,11 +780,16 @@ class AudioSender internal constructor(
                 writePacket(rtp.sequence, rtp.timestamp + missing, rtp.nonce, first)
                 rtp.advance(epoch, missing)
             }
-            if (manualFirstPacketPending) {
-                manualFirstPacketPending = false
-                log("GT5-AUDIO: 手动恢复后 ${codec.name} 首包已发送 sender=$diagnosticSenderId seq=${(rtp.sequence - 1) and 0xFFFF} gapSamples=$missing")
+            if (retryFirstPacketPending) {
+                retryFirstPacketPending = false
+                val prefix = if (automaticRetry) "AUDIO-AUTO: 自动恢复后" else "AUDIO-RETRY: 手动恢复后"
+                log("$prefix ${codec.name} 首包已发送 sender=$diagnosticSenderId seq=${(rtp.sequence - 1) and 0xFFFF} gapSamples=$missing")
             } else if (restarted) {
                 log("AUDIO: 本机恢复后已发送首包，沿用当前音频流 sender=$diagnosticSenderId gapSamples=$missing")
+            } else if (missing > 0 && gt5Timeline != null) {
+                log("AUDIO-CLOCK: GT5 AAC 持续落后，已校准 sender=$diagnosticSenderId epoch=$epoch " +
+                    "seq=${(rtp.sequence - 1) and 0xFFFF} missingSamples=$missing sampleRate=$sampleRate " +
+                    "adjustedMs=${missing * 1_000L / sampleRate} nextTs=${rtp.timestamp}")
             } else if (missing > 0) {
                 log("AUDIO: 手机唤醒后重新对齐播放时钟 sender=$diagnosticSenderId epoch=$epoch missingSamples=$missing sampleRate=$sampleRate")
             } else if (first && epoch != 0L) {
@@ -731,16 +798,28 @@ class AudioSender internal constructor(
             packetsSent++
             bytesSent += wireBytes
             sent = true
-            true
+            gt5Gap?.sent(epoch, sendStartedNs, socketStartNs, socketEndNs)?.let { gap ->
+                // Outside the cursor lock. The durations describe local calls, not receiver playback.
+                runCatching {
+                    log(
+                        "AUDIO-GAP: sender=$diagnosticSenderId epoch=$epoch seq=${(rtp.sequence - 1) and 0xFFFF} " +
+                            "restarted=$restarted gapSamples=$missing signalAgeMs=${captureStats.signalAgeMs(socketEndNs / 1_000_000L)} " +
+                            gap.fields(),
+                    )
+                }
+            }
+            PacketResult.SENT
         } catch (error: IOException) {
             log("AUDIO: UDP 发送失败 - ${error.message}")
-            false
+            PacketResult.FAILED
         } finally {
-            sendStats.recordSend(
-                sendStartedNs, android.os.SystemClock.elapsedRealtimeNanos(), payload.size, wireBytes,
-                samplesPerPacket, sent,
-            )
-            if (!sent) logSendWindow("send_error", force = true)
+            if (!skipped) {
+                sendStats.recordSend(
+                    sendStartedNs, android.os.SystemClock.elapsedRealtimeNanos(), payload.size, wireBytes,
+                    samplesPerPacket, sent,
+                )
+                if (!sent) logSendWindow("send_error", force = true)
+            }
         }
     }
 

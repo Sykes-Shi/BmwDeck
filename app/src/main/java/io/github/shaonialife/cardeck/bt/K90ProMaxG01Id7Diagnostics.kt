@@ -68,16 +68,16 @@ internal class K90ProMaxG01Id7Diagnostics(
     companion object {
         private val runs = AtomicLong()
 
+        fun enabled(profile: CompatAudioProfile?, address: String?): Boolean =
+            profile != null && !address.isNullOrBlank() &&
+                matches(BuildConfig.COMPAT_EDITION, Build.MANUFACTURER, Build.MODEL, profile, address)
+
         fun start(
-            profile: CompatAudioProfile?,
-            address: String?,
+            address: String,
             automatic: Boolean,
             isCurrent: () -> Boolean,
             log: (String) -> Unit,
-        ): K90ProMaxG01Id7Diagnostics? {
-            if (address == null || !matches(BuildConfig.COMPAT_EDITION, Build.MANUFACTURER, Build.MODEL, profile, address)) {
-                return null
-            }
+        ): K90ProMaxG01Id7Diagnostics {
             val diagnostics = K90ProMaxG01Id7Diagnostics(address, runs.incrementAndGet(), SystemClock::elapsedRealtime, isCurrent, log)
             val origin = if (automatic) "automatic" else "manual"
             val version = " origin=$origin version=${BuildConfig.VERSION_NAME} build=${BuildConfig.VERSION_CODE}"
@@ -95,7 +95,7 @@ internal class K90ProMaxG01Id7Diagnostics(
             compatEdition && !address.isNullOrBlank() &&
                 manufacturer.equals("Xiaomi", ignoreCase = true) && model.equals("25102RKBEC", ignoreCase = true) &&
                 profile?.forPeer(address)?.let {
-                    it.head == HeadUnitProfile.BMW_G01_ID7 && it.phone == PhoneProfile.REDMI_K90_PRO_MAX
+                    !it.universal && it.head == HeadUnitProfile.BMW_G01_ID7 && it.phone == PhoneProfile.REDMI_K90_PRO_MAX
                 } == true
     }
 }

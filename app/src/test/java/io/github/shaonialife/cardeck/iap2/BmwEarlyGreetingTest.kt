@@ -61,6 +61,18 @@ class BmwEarlyGreetingTest {
         runScenario(earlyGreeting = false, sendsWifi = false)
     }
 
+    @Test fun selected58KAnd58OEnableOneGreetingOnly() {
+        runScenario(true, preferCtrlInvitation = false, model = "MGU-58-K", trial58 = true)
+        runScenario(true, preferCtrlInvitation = false, model = "MGU-58-O", trial58 = true, earlyWifi = true)
+    }
+
+    @Test fun otherModelOrdinaryBluetoothAndTrialOffUseExistingOrder() {
+        runScenario(false, model = "MGU-58-K")
+        runScenario(false, model = "MGU-58-O", eaName = "de.bmw.a4a.bt", trial58 = true)
+        runScenario(false, model = "MGU-86-BMW", trial58 = true)
+        runScenario(false, model = "MGU-35-P", trial58 = true)
+    }
+
     private fun runScenario(
         earlyGreeting: Boolean,
         preferCtrlInvitation: Boolean = earlyGreeting,
@@ -70,6 +82,7 @@ class BmwEarlyGreetingTest {
         eaName: String = "com.bmw.carplay",
         receivesWifi: Boolean = true,
         sendsWifi: Boolean = true,
+        trial58: Boolean = false,
     ) {
         val pair = InMemoryStreamPair()
         val phone = Iap2LinkChannel(pair.sideA, name = "bmw-v3-phone")
@@ -140,7 +153,7 @@ class BmwEarlyGreetingTest {
                     callbacks.incrementAndGet()
                 },
                 bmwProbeAttempts = budget,
-            ).run(5_000)
+            ).apply { early58Trial = { trial58 } }.run(5_000)
             receiverThread.join(1_000)
             assertTrue("The mock receiver must complete the expected sequence", !receiverThread.isAlive)
             assertNull("Unexpected receiver sequence", receiverFailure.get())

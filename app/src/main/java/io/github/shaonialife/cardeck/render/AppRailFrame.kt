@@ -9,7 +9,9 @@ internal data class AppRailFrame(
     val width: Int, val height: Int, val dockWidth: Int, val dockHeight: Int,
     val sourceWidth: Int, val sourceHeight: Int, val displayId: Int, val revision: Long, val densityDpi: Int = 160, val sceneGeneration: Long = 0,
     val dashboard: Boolean = false,
+    val widgets: Boolean = false,
 ) {
+    val grid get() = dashboard || widgets
     enum class Side { LEFT, RIGHT, BOTTOM }
     private val fit = min(width.toDouble() / sourceWidth.coerceAtLeast(1), height.toDouble() / sourceHeight.coerceAtLeast(1))
     val contentWidth = (sourceWidth * fit).roundToInt().coerceIn(1, width)

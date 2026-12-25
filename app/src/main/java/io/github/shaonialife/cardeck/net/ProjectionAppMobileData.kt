@@ -62,6 +62,11 @@ internal object ProjectionAppMobileData {
         }
     }
 
+    // The same desktop keeps its apps, observers and user pause through a short transport gap.
+    fun recheck(generation: Long) {
+        current?.takeIf { it.generation == generation }?.let { schedule(it, true) }
+    }
+
     fun note(context: Context, generation: Long, packageName: String) {
         if (packageName.isBlank() || packageName == context.packageName || packageName == BixbyNetworkPolicy.PACKAGE) return
         val s = current ?: return

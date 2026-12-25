@@ -22,25 +22,34 @@ object ShizukuGate {
     /** Shizuku 授权请求码（授权结果回调按它过滤）。 */
     const val PERMISSION_REQUEST_CODE = 101
 
-    /** Shizuku App 包名（打开/检测共用）。 */
-    const val PACKAGE_NAME = "moe.shizuku.privileged.api"
+    private const val MANAGER_PERMISSION = "moe.shizuku.manager.permission.MANAGER"
+    private val managers = listOf("moe.shizuku.privileged.api", "moe.shizuku.privilegedapi", "af.shizuku.plus.api")
 
-    fun state(context: Context): State {
+    /** A package name is used only for troubleshooting a stopped service and explicit user launches. */
+    fun installedManager(context: Context): String? {
+        val pm = context.packageManager
+        val owner = runCatching { pm.getPermissionInfo(MANAGER_PERMISSION, 0).packageName }.getOrNull()
+        return knownManager(owner) { pkg -> runCatching { pm.getPackageInfo(pkg, 0) }.isSuccess }
+    }
+
+    internal fun knownManager(owner: String?, installed: (String) -> Boolean): String? =
+        owner?.takeIf { it in managers && installed(it) } ?: managers.firstOrNull(installed)
+
+    fun state(context: Context): State = probe(
+        ping = { rikka.shizuku.Shizuku.pingBinder() },
+        granted = { rikka.shizuku.Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED },
+        installed = { installedManager(context) != null },
+    )
+
+    internal fun probe(ping: () -> Boolean, granted: () -> Boolean, installed: () -> Boolean): State {
+        if (!runCatching(ping).getOrDefault(false)) {
+            return if (installed()) State.NOT_RUNNING else State.NOT_INSTALLED
+        }
+        // A dead binder between ping and the permission check must not be reported as an authorization denial.
         return try {
-            context.packageManager.getPackageInfo(PACKAGE_NAME, 0)
-        } catch (_: PackageManager.NameNotFoundException) {
-            return State.NOT_INSTALLED
-        }.let {
-            try {
-                if (!rikka.shizuku.Shizuku.pingBinder()) return State.NOT_RUNNING
-                if (rikka.shizuku.Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                    State.READY
-                } else {
-                    State.UNAUTHORIZED
-                }
-            } catch (_: Throwable) {
-                State.NOT_RUNNING
-            }
+            if (granted()) State.READY else State.UNAUTHORIZED
+        } catch (_: Throwable) {
+            State.NOT_RUNNING
         }
     }
 

@@ -8,17 +8,17 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class UniversalBluetoothRunTest {
-    private val target = "02:64:00:00:00:01"
+class SelectedBluetoothRunTest {
+    private val target = "01:23:45:67:89:AB"
 
     @Test fun onlyWaitForACallbackWhenTheListenerOpened() {
-        val run = UniversalBluetoothRun(target) { true }
+        val run = SelectedBluetoothRun(target) { true }
         assertEquals(8_000L, run.callbackWaitMillis(listening = true))
         assertEquals(0L, run.callbackWaitMillis(listening = false))
     }
 
     @Test fun aCallbackCanWinWhileAnOutboundConnectIsBlocked() {
-        val run = UniversalBluetoothRun(target) { true }
+        val run = SelectedBluetoothRun(target) { true }
         val inbound = Any()
         val outbound = Any()
         assertTrue(run.canDial(target))
@@ -36,10 +36,10 @@ class UniversalBluetoothRunTest {
 
     @Test fun aDifferentCarAndLateEventsAfterCancellationAreIgnored() {
         var current = true
-        val run = UniversalBluetoothRun(target) { current }
+        val run = SelectedBluetoothRun(target) { current }
         val socket = Any()
         assertFalse(run.canDial(null))
-        assertFalse(run.claim("02:64:00:00:00:02", socket))
+        assertFalse(run.claim("01:23:45:67:89:AC", socket))
         assertTrue(run.claim(target, socket))
         current = false
         assertFalse(run.owns(socket))
@@ -51,7 +51,7 @@ class UniversalBluetoothRunTest {
         val start = CountDownLatch(1)
         val done = CountDownLatch(2)
         val won = AtomicInteger()
-        val run = UniversalBluetoothRun(target) { true }
+        val run = SelectedBluetoothRun(target) { true }
         repeat(2) {
             Thread {
                 start.await()

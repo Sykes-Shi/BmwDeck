@@ -4,6 +4,25 @@ package io.github.shaonialife.cardeck.net
 internal object ConnectedWifiSelection {
     data class Candidate<N>(val network: N, val ssid: String?, val advertisesInternet: Boolean)
 
+    /** 拒绝后只允许重选本轮指定、当前仍选中、且与端点来源相同的车机。 */
+    fun sameReceiver(selected: String?, peer: String?, current: Long?): Boolean =
+        current != null && selected != null && selected.equals(peer, ignoreCase = true) &&
+            selected.replace(":", "").toLongOrNull(16) == current
+
+    /** 只核对进程绑定的那张网。系统默认 WLAN 可能是另一张网，不能替代绑定结果。 */
+    fun <N> confirmedMismatch(
+        expected: String,
+        bound: N,
+        candidates: List<Candidate<N>>,
+        systemSsid: () -> String?,
+    ): Boolean {
+        fun usable(value: String?) = value?.takeUnless { it.isBlank() || it.equals("<unknown ssid>", true) }
+        if (usable(expected) == null) return false
+        val current = candidates.singleOrNull { it.network == bound } ?: return false
+        val observed = usable(current.ssid) ?: if (candidates.size == 1) usable(systemSsid()) else null
+        return observed != null && observed != expected
+    }
+
     data class Upstream<N>(
         val network: N, val validatedInternet: Boolean, val vpn: Boolean,
         val wifi: Boolean, val cellularOrEthernet: Boolean,

@@ -21,11 +21,16 @@ internal fun Iap2LinkChannel.runSenderSession(
     peerAddress: String?,
     acceptsEvent: () -> Boolean = { true },
 ) {
+    val trial = SessionController.selectedTrial(peerAddress) { isAlive && acceptsEvent() }
     val session =
         Iap2SenderSession(
             this,
             { line -> log(line) },
-            resolveBluetoothMac(context, log),
+            resolveBluetoothMac(context, log).also { mac ->
+                phoneIdentityHint = io.github.shaonialife.cardeck.BluetoothIdentityHint(
+                    android.os.SystemClock.elapsedRealtime(), mac == DeviceIdentity.PLACEHOLDER_MAC,
+                )
+            },
             DeviceIdentity.deviceName(context),
             { wifi -> if (acceptsEvent()) onWifiCredentials(wifi) },
             { update -> if (acceptsEvent()) onEndpointUpdate(update.copy(bluetoothPeerAddress = peerAddress)) },
@@ -33,9 +38,16 @@ internal fun Iap2LinkChannel.runSenderSession(
             context.applicationContext,
             reportHotspotWait = SessionController.profileForConnectedPeer(peerAddress)?.useGt5Id9Fixes == true,
         )
+    if (trial != null) {
+        session.early58Trial = { acceptsEvent() && isAlive && trial.early() }
+        session.missingHotspot = { alive -> if (acceptsEvent()) trial.missing(alive) }
+    }
     val endpoint = session.run(timeoutMillis)
     if (!acceptsEvent()) return
-    onEndpoint(endpoint.copy(bluetoothPeerAddress = peerAddress))
+    val actual = endpoint.copy(bluetoothPeerAddress = peerAddress)
+    if (endpoint.ssid.isBlank() && io.github.shaonialife.cardeck.net.VerifiedWlan.enabled(context)) {
+        if (trial == null || !trial.verified || !isAlive || !trial.offer(actual)) return
+    } else onEndpoint(actual)
     // Phase 2 过渡：保持控制通道存活记录配件消息；AirPlay 配对由 onEndpoint 回调发起
     session.pumpIncomingForever()
 }

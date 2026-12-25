@@ -286,6 +286,7 @@ class DockActivity : CarAppearanceActivity() {
 
     /** 壁纸背景（全流画布切片，与桌面同源同路径——交界处逐像素连续）。 */
     private var wallpaperView: ImageView? = null
+    private var dockBitmap: android.graphics.Bitmap? = null
     private var wallpaperRequested: WallpaperSelection? = null
 
     private val wallpaperListener: (Long) -> Unit = {
@@ -381,7 +382,8 @@ class DockActivity : CarAppearanceActivity() {
         refreshWallpaperIfChanged()
         applyDockPrefs()
         clockView?.setTextColor(carPalette.text)
-        batteryText?.setTextColor(carPalette.secondary)
+        batteryText?.setTextColor(carPalette.text)
+        findViewById<View>(R.id.dockDivider).setBackgroundColor(if (day) 0x33192940 else 0x38FFFFFF)
         val palette = carPalette
         palette.background(suggestionsButton, R.drawable.bg_dock_control)
         suggestionsButton.setTextColor(palette.text)
@@ -445,33 +447,11 @@ class DockActivity : CarAppearanceActivity() {
         refreshWallpaperIfChanged()
     }
 
-    /**
-     * 应用 dock 外观偏好：暗幕强度（scrim View 的黑 alpha）+ 背景高斯模糊
-     * （RenderEffect，API 31+；半径按 dock 物理像素，最大 40px——乘 designScale
-     * 保证高分辨率车机上模糊观感与奥迪基准一致）。
-     */
+    // The full-resolution image stays sharp outside the rounded glass.
     private fun applyDockPrefs() {
-        val scrim = findViewById<View>(R.id.dockScrim) ?: return
-        val alpha = (DockPrefs.scrimOpacity(this) * 255 / 100).coerceIn(0, 255)
-        scrim.background =
-            android.graphics.drawable.ColorDrawable(
-                if (carPalette.day) androidx.core.graphics.ColorUtils.setAlphaComponent(carPalette.surface, alpha.coerceAtLeast(228))
-                else android.graphics.Color.argb(alpha, 0, 0, 0),
-            )
-        val wallpaper = wallpaperView ?: return
-        val percent = DockPrefs.blur(this)
-        if (percent <= 0) {
-            wallpaper.setRenderEffect(null)
-        } else {
-            val radius = percent / 100f * 40f * designScale
-            wallpaper.setRenderEffect(
-                android.graphics.RenderEffect.createBlurEffect(
-                    radius,
-                    radius,
-                    android.graphics.Shader.TileMode.CLAMP,
-                ),
-            )
-        }
+        findViewById<DockGlassView>(R.id.dockScrim).bind(
+            dockBitmap, carPalette.day, DockPrefs.scrimOpacity(this), DockPrefs.blur(this), barForm,
+        )
     }
 
     /** 壁纸版本变化时后台重解码并换图（监听器模式下与桌面同步更新）。 */
@@ -500,7 +480,13 @@ class DockActivity : CarAppearanceActivity() {
                         "view=${params.width}x${params.height} top=${params.topMargin}",
                 )
                 runOnUiThread {
-                    if (!isDestroyed && selection == WallpaperStore.selection(carPalette.day)) view.setImageBitmap(bitmap)
+                    if (!isDestroyed && selection == wallpaperRequested &&
+                        selection == WallpaperStore.selection(carPalette.day)
+                    ) {
+                        dockBitmap = bitmap
+                        view.setImageBitmap(bitmap)
+                        applyDockPrefs()
+                    }
                 }
             } else {
                 runOnUiThread {
@@ -534,7 +520,7 @@ class DockActivity : CarAppearanceActivity() {
             status == BatteryManager.BATTERY_STATUS_CHARGING ||
                 status == BatteryManager.BATTERY_STATUS_FULL
         runOnUiThread {
-            batteryText?.text = (if (charging) "⚡" else "") + "$percent%"
+            batteryText?.text = getString(R.string.dock_battery_percent, if (charging) "⚡" else "", percent)
             val bar = batteryBar
             val fill = batteryFill
             if (bar != null && fill != null) {

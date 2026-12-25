@@ -7,7 +7,7 @@
      字号不在 XML 里写死：DockActivity 按「设计 px × designScale」以 PX 设置
      （不用 sp——dock 是像素级设计画布，不跟随手机字体缩放）。
      壁纸：DockActivity 在代码里往 dockWallpaper 塞「全流画布切片」（与桌面
-     同源同路径，交界连续）；scrim 20% 黑压住壁纸保证内容可读。
+     同源同路径，交界连续）；仅在圆角框内叠加虚化和日夜底色。
      窗口必须不透明——半透明窗口下系统会往这块虚拟屏合成手机自身壁纸
      （曾导致 dock 显示手机壁纸、与桌面壁纸错位的根因）。 -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
@@ -22,7 +22,8 @@
         android:importantForAccessibility="no"
         android:scaleType="fitXY" />
 
-    <View
+    <io.github.shaonialife.cardeck.launcher.DockGlassView
+        android:importantForAccessibility="no"
         android:id="@+id/dockScrim"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
@@ -34,8 +35,8 @@
         android:gravity="center_horizontal"
         android:paddingLeft="3.05dp"
         android:paddingRight="3.05dp"
-        android:paddingTop="4.57dp"
-        android:paddingBottom="4.57dp">
+        android:paddingTop="8.40dp"
+        android:paddingBottom="6.10dp">
 
     <TextView
         android:id="@+id/dockClock"
@@ -118,6 +119,8 @@
 
     <View
         android:layout_width="match_parent"
+        android:id="@+id/dockDivider"
+        android:layout_marginHorizontal="6.10dp"
         android:layout_height="0.38dp"
         android:layout_marginBottom="1.52dp"
         android:background="#3A3A3C" />

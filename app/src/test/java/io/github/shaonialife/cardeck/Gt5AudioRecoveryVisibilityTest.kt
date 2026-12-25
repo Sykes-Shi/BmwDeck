@@ -2,6 +2,7 @@ package io.github.shaonialife.cardeck
 
 import android.view.View
 import io.github.shaonialife.cardeck.audio.CompatAudioProfile
+import io.github.shaonialife.cardeck.audio.Gt5AudioStatus
 import io.github.shaonialife.cardeck.audio.HeadUnitProfile
 import io.github.shaonialife.cardeck.audio.PhoneProfile
 import org.junit.Assert.assertEquals
@@ -10,10 +11,16 @@ import org.junit.Test
 class Gt5AudioRecoveryVisibilityTest {
     @Test
     fun connectionTagDescribesPhoneSendingForGt5AndKeepsOtherProfilesText() {
-        assertEquals(R.string.gt5_phone_audio_sending, connectionAudioStatusLabel(gt5Session = true, sending = true))
-        assertEquals(R.string.gt5_phone_audio_not_sending, connectionAudioStatusLabel(gt5Session = true, sending = false))
-        assertEquals(R.string.connection_car_audio_on, connectionAudioStatusLabel(gt5Session = false, sending = true))
-        assertEquals(R.string.connection_car_audio_off, connectionAudioStatusLabel(gt5Session = false, sending = false))
+        assertEquals(R.string.gt5_phone_audio_sending, connectionAudioStatusLabel(Gt5AudioStatus.SENDING, true))
+        assertEquals(R.string.gt5_phone_audio_not_sending, connectionAudioStatusLabel(Gt5AudioStatus.STOPPED, false))
+        assertEquals(R.string.connection_car_audio_on, connectionAudioStatusLabel(null, true))
+        assertEquals(R.string.connection_car_audio_off, connectionAudioStatusLabel(null, false))
+    }
+
+    @Test fun runningAloneCannotOverrideTheObservedPhoneStatus() {
+        assertEquals(R.string.gt5_phone_audio_waiting, connectionAudioStatusLabel(Gt5AudioStatus.WAITING_FIRST, true))
+        assertEquals(R.string.gt5_phone_audio_stale, connectionAudioStatusLabel(Gt5AudioStatus.STALE, true))
+        assertEquals(R.string.gt5_phone_audio_silent, connectionAudioStatusLabel(Gt5AudioStatus.SILENT, true))
     }
 
     @Test

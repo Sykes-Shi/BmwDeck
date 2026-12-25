@@ -23,6 +23,11 @@ internal class AudioRtpCursor(private val samplesPerPacket: Long) {
 
     private var segment = 0L
     private var lastPacketAtNanos: Long? = null
+    private var gt5Timeline: Gt5AacTimeline? = null
+
+    @Synchronized
+    fun gt5AacTimeline(sampleRate: Int): Gt5AacTimeline =
+        gt5Timeline ?: Gt5AacTimeline(sampleRate).also { gt5Timeline = it }
 
     @Synchronized fun syncPosition() = SyncPosition(timestamp, lastEpoch, segment)
 
@@ -73,3 +78,7 @@ internal class AudioSyncCadence {
         quietEpoch = epoch
     }
 }
+
+/** A stale batch lost its turn to a phone call, not its transport. */
+internal fun canSendAudioFrame(running: Boolean, batchEpoch: Long, currentEpoch: Long?) =
+    running && currentEpoch == batchEpoch

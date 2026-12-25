@@ -35,6 +35,7 @@ import io.github.shaonialife.cardeck.audio.ConnectionAudioSettings
 import io.github.shaonialife.cardeck.audio.ConnectionSound
 import io.github.shaonialife.cardeck.ui.ConnectionAudioDialog
 import io.github.shaonialife.cardeck.audio.AudioSender
+import io.github.shaonialife.cardeck.audio.Gt5AudioStatus
 import io.github.shaonialife.cardeck.bt.XiaomiBluetoothProfileCompat
 import io.github.shaonialife.cardeck.bt.BtProfiles
 import io.github.shaonialife.cardeck.bt.IqooId7BluetoothCompat
@@ -67,11 +68,13 @@ internal inline fun gt5AudioRecoveryVisibility(
     canRetry: () -> Boolean,
 ): Int = if (compatEdition && pictureSent && canRetry()) View.VISIBLE else View.GONE
 
-internal fun connectionAudioStatusLabel(gt5Session: Boolean, sending: Boolean): Int = when {
-    gt5Session && sending -> R.string.gt5_phone_audio_sending
-    gt5Session -> R.string.gt5_phone_audio_not_sending
-    sending -> R.string.connection_car_audio_on
-    else -> R.string.connection_car_audio_off
+internal fun connectionAudioStatusLabel(gt5: Gt5AudioStatus?, sending: Boolean): Int = when (gt5) {
+    Gt5AudioStatus.WAITING_FIRST -> R.string.gt5_phone_audio_waiting
+    Gt5AudioStatus.STALE -> R.string.gt5_phone_audio_stale
+    Gt5AudioStatus.SILENT -> R.string.gt5_phone_audio_silent
+    Gt5AudioStatus.STOPPED -> R.string.gt5_phone_audio_not_sending
+    Gt5AudioStatus.SENDING -> R.string.gt5_phone_audio_sending
+    null -> if (sending) R.string.connection_car_audio_on else R.string.connection_car_audio_off
 }
 
 /**
@@ -273,6 +276,8 @@ class MainActivity : AppCompatActivity() {
     private val pendingStartAfterBtPermission =
         java.util.concurrent.atomic
             .AtomicBoolean(false)
+
+    private val widgetSettings = io.github.shaonialife.cardeck.ui.WidgetSettings(this)
 
     /** 车机壁纸选择（Photo Picker；无需存储权限）。选中即持久化并通知合成器换图。 */
     private val wallpaperPicker =
@@ -754,7 +759,7 @@ class MainActivity : AppCompatActivity() {
             ShizukuGate.State.NOT_RUNNING ->
                 actions +=
                     DarkMessageDialog.Action("打开 Shizuku", DarkMessageDialog.Emphasis.PRIMARY) {
-                        val intent = packageManager.getLaunchIntentForPackage(ShizukuGate.PACKAGE_NAME)
+                        val intent = ShizukuGate.installedManager(this)?.let(packageManager::getLaunchIntentForPackage)
                         if (intent == null) {
                             snack("无法打开 Shizuku App——请手动打开")
                         } else {
@@ -1206,6 +1211,20 @@ class MainActivity : AppCompatActivity() {
 
         // 这个入口编辑后续连接的默认值，也能单独发起本次系统授权。
         findViewById<View>(R.id.rowConnectionAudio).setOnClickListener { editConnectionSound() }
+        findViewById<View>(R.id.btnDeskPreview).setOnClickListener {
+            startActivity(Intent(this, io.github.shaonialife.cardeck.launcher.DeskPreviewActivity::class.java))
+        }
+        findViewById<TextView>(R.id.btnVerifiedWlan).also { button ->
+            val chooser = io.github.shaonialife.cardeck.ui.PreviewWlanDialog
+            button.text = chooser.label(this)
+            button.setOnClickListener { chooser.show(this) { button.text = chooser.label(this) } }
+        }
+        findViewById<View>(R.id.btnCarPicture).setOnClickListener {
+            io.github.shaonialife.cardeck.ui.CarPictureDialog.show(this)
+        }
+        findViewById<View>(R.id.btnAudioMark).setOnClickListener {
+            io.github.shaonialife.cardeck.audio.AudioWatch.mark(this)
+        }
 
         // ---- 车机显示 ----
         findViewById<LinearLayout>(R.id.rowDim).setOnClickListener {
@@ -1225,6 +1244,7 @@ class MainActivity : AppCompatActivity() {
             log("DIMMER: 手动省电暗幕（仍未锁定，点击屏幕恢复）")
         }
 
+        widgetSettings.bind()
         findViewById<TextView>(R.id.btnWallpaperPick).setOnClickListener {
             wallpaperPicker.launch(
                 androidx.activity.result.PickVisualMediaRequest(
@@ -1375,6 +1395,13 @@ class MainActivity : AppCompatActivity() {
         updateConnectedSubline()
         updateHeroStats()
         updateAudioTag()
+        val soundStatus = if (s == HeroState.CONNECTED) io.github.shaonialife.cardeck.audio.AudioWatch.status(this) else ""
+        val soundVisibility = if (soundStatus.isEmpty()) View.GONE else View.VISIBLE
+        findViewById<View>(R.id.btnAudioMark).visibility = soundVisibility
+        findViewById<TextView>(R.id.audioHealth).apply {
+            visibility = soundVisibility
+            if (text.toString() != soundStatus) text = soundStatus
+        }
         findViewById<View>(R.id.gt5AudioRecovery).visibility = gt5AudioRecoveryVisibility(
             BuildConfig.COMPAT_EDITION, s == HeroState.CONNECTED, SessionController::canRetryGt5Audio,
         )
@@ -1454,7 +1481,10 @@ class MainActivity : AppCompatActivity() {
                 .toString()
                 .trim()
                 .ifEmpty { "车机热点" }
-        heroSubline.text = String.format(Locale.US, "手机已送出画面 · %s · %02d:%02d", ssid, mm, ss)
+        val canReturn = SessionController.canRefreshBmwScreen()
+        findViewById<View>(R.id.btnRefreshBmwScreen).visibility = if (canReturn) View.VISIBLE else View.GONE
+        heroSubline.text = String.format(Locale.US, "手机已送出画面 · %s · %02d:%02d%s",
+            ssid, mm, ss, sentPictureHint(elapsed, canReturn))
     }
 
     private fun updateAudioTag() {
@@ -1463,9 +1493,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.gt5MainAudioHint).visibility =
             if (gt5Session && SessionController.gt5MainAudioReturnPending()) View.VISIBLE else View.GONE
         if (!pictureSent) return
-        val on =
-            SessionController.audioEnabledForSession &&
-                SessionController.audioSender?.isRunning == true
+        val sender = SessionController.audioSender?.takeIf { SessionController.audioEnabledForSession }
+        val status = if (gt5Session) sender?.gt5AudioStatus() ?: Gt5AudioStatus.STOPPED else null
+        val on = if (gt5Session) status == Gt5AudioStatus.SENDING else SessionController.audioEnabledForSession
         val icon =
             ContextCompat.getDrawable(
                 this,
@@ -1473,7 +1503,7 @@ class MainActivity : AppCompatActivity() {
             )!!
         DrawableCompat.setTint(icon.mutate(), getColor(if (on) R.color.m3_ok else R.color.m3_outline))
         audioTag.setCompoundDrawablesWithIntrinsicBounds(icon, null, null, null)
-        audioTag.setText(connectionAudioStatusLabel(gt5Session, on))
+        audioTag.setText(connectionAudioStatusLabel(status, on))
     }
 
     private fun refreshCompatibilityLabel() {
@@ -2689,9 +2719,7 @@ class MainActivity : AppCompatActivity() {
             val summary = results.joinToString("；") + "；残留屏释放 $released/${ids.size}"
             log("SHELL-RESET: $summary")
             runOnUiThread {
-                shellStateText.text = "复位结果：\n" + results.joinToString("\n") +
-                    "\n残留虚拟屏: 释放 $released/${ids.size}（保留当前会话屏）\n" +
-                    "提示：letterbox 调优会在下次连接时自动重新应用"
+                shellStateText.text = getString(R.string.reset_screen_result, results.joinToString("\n"), released, ids.size)
                 refreshShellState()
             }
         }

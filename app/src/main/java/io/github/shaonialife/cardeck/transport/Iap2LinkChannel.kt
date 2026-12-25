@@ -41,6 +41,8 @@ class Iap2LinkChannel(
 
     val isAlive: Boolean get() = !terminated
 
+    @Volatile internal var phoneIdentityHint: io.github.shaonialife.cardeck.BluetoothIdentityHint? = null
+
     init {
         engine.onPeerSynchronizationAdopted = { sync ->
             log(

@@ -1,0 +1,5 @@
+<resources>
+    <string name="audio_mark_action">刚才没声音</string>
+    <string name="car_picture_action">本车画面</string>
+    <string name="reset_screen_result">复位结果：\n%1$s\n残留虚拟屏: 释放 %2$d/%3$d（保留当前会话屏）\n提示：letterbox 调优会在下次连接时自动重新应用</string>
+</resources>

@@ -17,8 +17,8 @@ android {
         applicationId = "io.github.shaonialife.cardeck.bmwprobe.compat"
         minSdk = 31
         targetSdk = 34
-        versionCode = 205
-        versionName = "$appVersionName-v64-compat.205"
+        versionCode = 218
+        versionName = "$appVersionName-v70-compat.218"
         buildConfigField("boolean", "COMPAT_EDITION", "true")
     }
 

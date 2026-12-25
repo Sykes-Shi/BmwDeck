@@ -56,6 +56,8 @@ class AirPlayClient(
     /** 非阻塞快照；BMW 在首次 DETECT 之后收到新 ctrl 邀请时可补一次探测。 */
     private val currentCtrlInviteCount: () -> Int = { 0 },
     private val createControlSocket: () -> Socket = { Socket() },
+    /** A verified WLAN handoff is good for exactly the Bluetooth-announced endpoint. */
+    private val pinEndpoint: Boolean = false,
 ) {
     /**
      * 当前使用的接收端端点。0x4301 晚到 / mDNS 后上线时由主控热更新；
@@ -125,14 +127,17 @@ class AirPlayClient(
 
     internal fun hasLiveEventReader(): Boolean = watchedEventSocket.get()?.isClosed == false
 
-    private val gt5AudioReturn = Gt5AudioReturn()
-    internal val gt5MainAudioRequestPending: Boolean get() = gt5AudioReturn.mainAudioRequestPending
+    private val audioReturnGuard = AudioReturnGuard()
+    internal val mainAudioRequestPending: Boolean get() = audioReturnGuard.mainAudioRequestPending
 
-    internal fun canResumeGt5Audio(): Boolean {
+    internal val receiverAudioBusy get() = !audioReturnGuard.available || currentMediaEpoch() == null
+
+    internal fun canResumeRecordedAudio(): Boolean {
         val control = socket ?: return false
-        return compatAudio?.useGt5Id9Fixes == true && !cancelled && !control.isClosed &&
-            readerSocket === control && readerThread?.isAlive == true && hasLiveEventReader() &&
-            gt5AudioReturn.available && currentMediaEpoch() != null
+        return !cancelled && !control.isClosed &&
+            readerSocket === control && readerThread?.isAlive == true && (compatAudio?.useGt5Id9Fixes != true || hasLiveEventReader()) &&
+            audioEvents.active(eventCommandSocket) && eventCommandSocket?.isClosed == false &&
+            audioReturnGuard.available && currentMediaEpoch() != null
     }
 
     private val peerDiagnostics = AirPlayDiagnosticCache()
@@ -160,6 +165,9 @@ class AirPlayClient(
 
     // ---- 对外流程 ----
 
+    /** 仅配对及初始 SETUP 使用；已有媒体流的状态码不能触发网络切换。 */
+    internal var onInitialForbidden: (() -> Unit)? = null
+
     /** pair-setup 是否被 403 拒绝（真车特征）；主控据此决定是否使用 BT 退役 hack。 */
     @Volatile
     var pairSetupRejected: Boolean = false
@@ -176,6 +184,10 @@ class AirPlayClient(
      */
     @Volatile
     var pairingForbidden: Boolean = false
+        private set
+
+    /** Most recent actual pairing/SETUP status, independent of transport fallback decisions. */
+    @Volatile internal var lastInitialForbidden = false
         private set
 
     /** 本轮是否真正开始过配对（TCP 连上过接收端）。DiPlay 断链 hack 的启用条件。 */
@@ -259,6 +271,7 @@ class AirPlayClient(
         newEndpoint: Iap2SenderSession.CarPlayEndpoint,
         reason: String,
     ): Boolean {
+        if (pinEndpoint) return false
         val old = endpoint
         val unchanged =
             old.ipAddresses == newEndpoint.ipAddresses &&
@@ -605,6 +618,7 @@ class AirPlayClient(
 
     @Volatile
     private var eventCommandSocket: Socket? = null
+    private val audioEvents = EventReaderState<Socket>()
 
     /** null = 明文事件通道（et=NONE 的老车机会话，catplay `EventsServer::unencrypted`）。 */
     @Volatile
@@ -634,6 +648,7 @@ class AirPlayClient(
         socket: Socket,
         cipher: ControlCipher?,
     ) {
+        audioEvents.bind(socket)
         eventCommandSocket = socket
         eventCommandCipher = cipher
     }
@@ -788,8 +803,8 @@ class AirPlayClient(
         val guard = borrowGuardLocked()
         val before = guard.isScreenAvailableToController()
         val mediaBefore = guard.mediaEpoch()
-        val gt5Changed = compatAudio?.useGt5Id9Fixes == true &&
-            gt5AudioReturn.changing(command["params"] as? Map<*, *>)
+        val wasPending = mainAudioRequestPending
+        val audioChanged = audioReturnGuard.changing(command["params"] as? Map<*, *>)
         val result = guard.apply(command, projectionShowing && controllerInputRevision != null)
         retryableScreenLoan = guard.captureUiRestoreRevision().takeIf(guard::canRetryScreenLoan)
         if (mediaBefore != null && guard.mediaEpoch() == null) log("AUDIO: 宝马原车通话开始，暂缓发送实时媒体")
@@ -797,11 +812,10 @@ class AirPlayClient(
         val returned = guard.consumeScreenReturn(before)
         log("EXPERIMENT v13: BMW mode update result=$result ${guard.summary()}")
         val accepted = sendCurrentModesLocked()
-        if (gt5Changed) {
-            val wasPending = gt5MainAudioRequestPending
-            gt5AudioReturn.replied(accepted)
-            if (wasPending != gt5MainAudioRequestPending) {
-                log("GT5-AUDIO: 主音频请求待归还=$gt5MainAudioRequestPending")
+        if (audioChanged) {
+            audioReturnGuard.replied(accepted)
+            if (compatAudio?.useGt5Id9Fixes == true && (wasPending != mainAudioRequestPending || !accepted)) {
+                log("GT5-AUDIO: 主音频请求待归还=$mainAudioRequestPending modesAccepted=$accepted")
             }
         }
         ModeChangeResult(accepted, returned)
@@ -890,9 +904,11 @@ class AirPlayClient(
                 log("AIRPLAY: SETUP 失败 - ${error.message}")
                 return null
             }
+        lastInitialForbidden = InitialAirPlayStatus.isForbidden(statusLine)
         if (!statusLine.contains("200")) {
             log("AIRPLAY: SETUP 应答 [$statusLine]（自报 deviceID=$deviceId）")
-            if (statusLine.contains("403")) {
+            if (InitialAirPlayStatus.isForbidden(statusLine)) {
+                onInitialForbidden?.invoke()
                 // 403 的两类成因按可能性排序：设备过滤（WinPlay 等「只接受指定
                 // iPhone」）最常见，其次是接收端不接受的配对/信任状态。把本机
                 // 蓝牙地址直接打出来，用户对照接收端设置即可自查。
@@ -2391,6 +2407,7 @@ class AirPlayClient(
                 var diagnosticReason = "reader_exit"
                 try {
                     val input = socket.getInputStream()
+                    audioEvents.started(socket)
                     while (true) {
                         val count =
                             try {
@@ -2484,6 +2501,7 @@ class AirPlayClient(
                     diagnosticReason =
                         if (error.message?.contains("connection reset", ignoreCase = true) == true) "connection_reset" else "io_error"
                 } finally {
+                    audioEvents.ended(socket)
                     // 先让试播失效，再记录；旧事件读线程不能取消新会话。
                     val wasCurrent = watchedEventSocket.compareAndSet(socket, null)
                     onEventReaderExit?.let { observe ->
@@ -2693,6 +2711,8 @@ class AirPlayClient(
             "AIRPLAY: $path req=${body.size}B -> [$statusLine] resp=${responseBody.size}B" +
                 if (responseBody.isNotEmpty()) " head=[$headHex]" else "",
         )
+        if (InitialAirPlayStatus.isForbidden(statusLine)) onInitialForbidden?.invoke()
+        lastInitialForbidden = InitialAirPlayStatus.isForbidden(statusLine)
         if (!statusLine.contains("200")) {
             throw IOException("POST $path 应答 [$statusLine]")
         }

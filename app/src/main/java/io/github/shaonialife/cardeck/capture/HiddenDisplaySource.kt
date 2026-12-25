@@ -28,6 +28,23 @@ class HiddenDisplaySource(
     var displayId: Int = -1
         private set
 
+    private var geometry: Triple<Int, Int, Int>? = null
+    private var generation = -1L
+
+    internal fun reattach(previous: HiddenDisplaySource, surface: Surface, width: Int, height: Int, densityDpi: Int): Boolean {
+        if (previous.displayId <= 0 || previous.displayId != VirtualLauncher.appDisplayId ||
+            previous.geometry != Triple(width, height, densityDpi) ||
+            previous.independentControllerFocus != independentControllerFocus ||
+            previous.viewport != viewport || canContinueStartup?.invoke("hidden_source") == false ||
+            ShizukuGate.state(context) != ShizukuGate.State.READY ||
+            !VirtualLauncher.resumeProjection(context, previous.generation, surface)) return false
+        displayId = previous.displayId
+        generation = previous.generation
+        geometry = previous.geometry
+        previous.displayId = -1
+        return true
+    }
+
     override fun attach(
         surface: Surface,
         width: Int,
@@ -72,6 +89,10 @@ class HiddenDisplaySource(
             )
         displayId =
             if (ok) VirtualLauncher.appDisplayId else -1
+        if (ok) {
+            generation = VirtualLauncher.sessionGeneration()
+            geometry = Triple(width, height, densityDpi)
+        }
         return ok
     }
 

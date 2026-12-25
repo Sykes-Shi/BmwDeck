@@ -49,6 +49,7 @@ class Iap2BluetoothServer(
     @Volatile
     private var activeChannel: Iap2LinkChannel? = null
     internal val hasControlChannel: Boolean get() = activeChannel != null
+    internal val phoneIdentityHint get() = activeChannel?.takeIf { it.isAlive }?.phoneIdentityHint
 
     val isRunning: Boolean get() = listeners.isRunning
 
@@ -59,12 +60,12 @@ class Iap2BluetoothServer(
     @Synchronized
     internal fun start(
         diagnostics: K90ProMaxG01Id7Diagnostics? = null,
-        universal: UniversalBluetoothRun? = null,
+        selectedRun: SelectedBluetoothRun? = null,
     ): Boolean {
-        return startListening(diagnostics, universal).also { diagnostics?.listenerResult(it) }
+        return startListening(diagnostics, selectedRun).also { diagnostics?.listenerResult(it) }
     }
 
-    private fun startListening(diagnostics: K90ProMaxG01Id7Diagnostics?, universal: UniversalBluetoothRun?): Boolean {
+    private fun startListening(diagnostics: K90ProMaxG01Id7Diagnostics?, selectedRun: SelectedBluetoothRun?): Boolean {
         if (listeners.isActive) return true
         if (!hasPermission()) {
             log("BT: 缺少 BLUETOOTH_CONNECT 权限")
@@ -83,13 +84,13 @@ class Iap2BluetoothServer(
         // Freeze both the selected peer and the opt-in for this start. Later setting changes
         // apply to the next start; a target change still invalidates any pending recovery.
         val targetAddress = targetProvider()?.address
-        if (universal != null && !universal.matches(targetAddress)) return false
-        val recoveryEnabled = universal != null || XiaomiBluetoothProfileCompat.enabled(context, targetAddress)
+        if (selectedRun != null && !selectedRun.matches(targetAddress)) return false
+        val recoveryEnabled = selectedRun != null || XiaomiBluetoothProfileCompat.enabled(context, targetAddress)
         val openListener = { adapter.listenUsingRfcommWithServiceRecord(SDP_NAME, IPHONE_IAP2_UUID) }
         return try {
             val run = listeners.start(targetAddress, recoveryEnabled, openListener) ?: return false
             log("BT: 监听 $SDP_NAME，等待接收端回连… run=${run.id} recoverOnce=$recoveryEnabled")
-            Thread({ acceptLoop(run, openListener, diagnostics, universal) }, "iap2-bt-accept").apply {
+            Thread({ acceptLoop(run, openListener, diagnostics, selectedRun) }, "iap2-bt-accept").apply {
                 isDaemon = true
                 start()
             }
@@ -105,7 +106,7 @@ class Iap2BluetoothServer(
         run: BluetoothListenerOwner.Run<BluetoothServerSocket>,
         openListener: () -> BluetoothServerSocket,
         diagnostics: K90ProMaxG01Id7Diagnostics?,
-        universal: UniversalBluetoothRun?,
+        selectedRun: SelectedBluetoothRun?,
     ) {
         try {
             while (listeners.isCurrent(run)) {
@@ -117,7 +118,7 @@ class Iap2BluetoothServer(
                         log("BT: accept 失败 run=${run.id} phase=accept ${error.javaClass.simpleName} - ${error.message}")
                         val recovered = try {
                             listeners.recover(run, {
-                                targetProvider()?.address?.takeIf { universal == null || universal.matches(it) }
+                                targetProvider()?.address?.takeIf { selectedRun == null || selectedRun.matches(it) }
                             }, openListener)
                         } catch (reopenError: IOException) {
                             log("BT: 监听恢复失败 run=${run.id} phase=listen ${reopenError.javaClass.simpleName} - ${reopenError.message}")
@@ -155,7 +156,7 @@ class Iap2BluetoothServer(
                     continue
                 }
                 // Claim synchronously: a completed outbound connect must not publish an overlapping handshake.
-                if (universal != null && !universal.claim(peerAddress, socket)) {
+                if (selectedRun != null && !selectedRun.claim(peerAddress, socket)) {
                     runCatching { socket.close() }
                     continue
                 }
@@ -163,11 +164,11 @@ class Iap2BluetoothServer(
                 log("BT: 接收端已连入 name=$peerName，开始 iAP2 发送端会话")
                 Thread({
                     try {
-                        if (listeners.isCurrent(run)) runSession(socket, run, universal)
+                        if (listeners.isCurrent(run)) runSession(socket, run, selectedRun)
                     } catch (error: IOException) {
                         if (listeners.isCurrent(run)) log("SESSION 失败: ${error.message}")
                     } finally {
-                        universal?.release(socket)
+                        selectedRun?.release(socket)
                         runCatching { socket.close() }
                     }
                 }, "iap2-bt-session").apply {
@@ -183,7 +184,7 @@ class Iap2BluetoothServer(
     private fun runSession(
         socket: BluetoothSocket,
         run: BluetoothListenerOwner.Run<BluetoothServerSocket>,
-        universal: UniversalBluetoothRun?,
+        selectedRun: SelectedBluetoothRun?,
     ) {
         val stream =
             StreamDuplexStream(socket.inputStream, socket.outputStream) {
@@ -192,13 +193,13 @@ class Iap2BluetoothServer(
         val channel = Iap2LinkChannel(stream, name = "iap2-bt") { line -> log(line) }
         try {
             synchronized(channelLock) {
-                if (!listeners.isCurrent(run) || (universal != null && !universal.owns(socket))) return
+                if (!listeners.isCurrent(run) || (selectedRun != null && !selectedRun.owns(socket))) return
                 activeChannel = channel
                 BtSessionGate.inboundActive = true
             }
             val peerAddress = runCatching { socket.remoteDevice.address }.getOrNull()
             channel.runSenderSession(context, SESSION_TIMEOUT_MILLIS, log, onEndpoint, onWifiCredentials, onEndpointUpdate, peerAddress) {
-                universal == null || (universal.owns(socket) && activeChannel === channel)
+                selectedRun == null || (selectedRun.owns(socket) && activeChannel === channel)
             }
         } finally {
             synchronized(channelLock) {
